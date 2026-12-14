@@ -42,3 +42,15 @@ Every `ai-rizz` invocation continues to parse active manifests from disk so oper
 4. Dual-mode (`commit` + `local`) conflict resolution and sync produce identical manifest and deployed-file results without re-expanding `COMMIT_MANIFEST_FILE` per local file.
 5. Manifest header parsing and entry read/add/remove helpers preserve all historical format, corruption-detection, and backwards-compatibility behaviors verified from git history, stockroom records, and existing test suites.
 6. All applicable unit and integration test suites pass, and isolated `/tmp` timing measurements report observed speedup multipliers on the targeted surfaces.
+
+## Rework (PR #56 Review Triage & Follow-up Issues)
+
+1. Fix the 3 actionable test-toothiness findings from PR #56 review without changing `ai-rizz` production behavior:
+   - **Item 9 (`tests/unit/test_manifest_parsing.test.sh`):** In `test_manifest_has_entry_exact_and_dot_literal`, add a fixture containing `rules/fooXmdc` and assert `manifest_has_entry` returns non-zero when queried for `rules/foo.mdc` so regex `.` wildcarding in the query argument is genuinely caught.
+   - **Item 10 (`tests/unit/test_manifest_parsing.test.sh`):** In `test_read_manifest_header_line_validates_without_exiting`, invoke `read_manifest_header_line` on the invalid manifest in a way that verifies execution continues after `return 1` (distinguishing `return 1` from `exit 1`).
+   - **Item 12 (`tests/integration/functions/test_list_fast_index.test.sh`):** In `test_cmd_list_fresh_after_manifest_mutations_in_same_shell`, invoke `cmd_list --all > "${out_file}"` directly in the current shell rather than inside `$(cmd_list --all)` command-substitution subshells so shell state persists across all four calls.
+2. Reply on PR #56 to each dismissed review comment/review explaining the disposition, and resolve the dismissed review threads on GitHub.
+3. Push the updated branch to PR #56 (`origin/faster`).
+4. Open two separate GitHub issues on `Texarkanine/ai-rizz` for sunsetting legacy compatibility layers (explicitly keeping `-s|--skibidi`):
+   - **Legacy A:** Sunset pre-`v1.0.0` 2-column manifest header support (`source_repo<TAB>target_dir`).
+   - **Legacy B:** Sunset `v1.1.0`/`v2.0.0` no-op `--hook-based-ignore` flag on `ai-rizz init`.

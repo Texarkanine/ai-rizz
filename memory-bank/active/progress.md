@@ -123,6 +123,18 @@ Speed up `ai-rizz` CLI actions (`list`, dual-mode `sync`/`resolve_conflicts`, gi
 * Insights
     - A single invalidated per-invocation deploy-plan table would unify `cmd_list`, `resolve_conflicts`, `file_exists_in_commit_mode`, and `copy_entry_to_target` if further entity types are added in the future
 
+## 2026-12-14 - REWORK - INITIATED
+
+* Work completed
+    - Evaluated PR #56 review feedback (`/pr-feedback-judge`, 12 items total: 3 test fixes in this PR, 9 dismissed)
+    - Initiated rework on `speedup-giesen-cli-actions` (prior complexity: Level 2)
+* Decisions made
+    - Fix PR #56 Items 9 (`test_manifest_has_entry_exact_and_dot_literal` regex-dot direction), 10 (`test_read_manifest_header_line_validates_without_exiting` non-subshell `return 1` vs `exit 1` check), and 12 (`test_cmd_list_fresh_after_manifest_mutations_in_same_shell` direct in-shell `cmd_list --all > file` calls without `$(...)` subshells), then push to PR #56
+    - Reply to and resolve all dismissed PR #56 review threads/comments on GitHub
+    - Open two GitHub issues to sunset legacy compatibility layers separately: (A) legacy 2-column manifest headers (`source_repo<TAB>target_dir` from pre-`v1.0.0`), and (B) the no-op `--hook-based-ignore` CLI flag on `init` (keep the `-s|--skibidi` easter-egg alias)
+* Insights
+    - None of the actionable PR #56 findings stem from backwards compatibility; retiring legacy 2-column headers and `--hook-based-ignore` cleanly belongs in separate breaking-change issues rather than bundling into this behavior-preserving speedup PR
+
 
 
 

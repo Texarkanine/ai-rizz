@@ -1,17 +1,12 @@
 # Active Context
 
 ## Current Task: speedup-giesen-cli-actions
-**Phase:** COMPLEXITY-ANALYSIS - COMPLETE
+**Phase:** PLAN - COMPLETE
 
 ## What Was Done
-- Completed `/speedup-giesen` audit of `ai-rizz` user-waited CLI surfaces (`list`, `add`, `remove`, `sync`, startup manifest helpers) and verified baseline timings in an isolated `/tmp` sandbox (`list` = `1.24s` global-only, `1.99s` 3-mode; local `git pull` = `0.015s`).
-- Recorded operator scope decisions from intent clarification:
-  - **Do 1 & 2** (primary UX pain point): eliminate `cmd_list` per-item manifest/ruleset re-scans and per-line external process/temp-file forks.
-  - **Reduce scope of 3**: keep auto-pulling on `list`/`add`/`sync` as a deliberate freshness feature so new upstream items always show up; only cut unnecessary wrapper work around git calls that preserves auto-pull behavior.
-  - **Strike 4**: keep `sync_all_modes` across all active modes on `add`/`remove` so upstream changes in any active mode are never silently left stale.
-  - **Do 5**: eliminate redundant commit-manifest re-expansions and \(O(C \times L)\) ruleset `find` scans in `resolve_conflicts` / `file_exists_in_commit_mode`.
-  - **Do 6 with historical audit**: comb git history and stockroom records for manifest-parsing invariants (2-column legacy headers, trailing tab defaults, corruption checks, fresh parse per invocation) before replacing `tr`/`wc`/`cut`/`tail`/`grep` pipelines and repeated manifest reads in `remove`.
-- Classified task as **Level 2: Simple Enhancement** (self-contained behavior-preserving speedup inside `ai-rizz` with well-defined scope and moderate regression risk around manifest parsing and symlinked ruleset items).
+- Audited git commit history (`f0c489b`, `6162843`), memory-bank archives (`20251213-readlinkf`, `20260512-mac-compat-bugs`), and stockroom records (`d777baf4`, `6209f72d`, `44744ee5`) for manifest-parsing, symlink-resolution, and cross-platform POSIX invariants.
+- Identified and mitigated a critical POSIX `IFS` tab-collapsing hazard (`IFS='	' read` would collapse empty fields between consecutive tabs and lump 5+ columns into column 4) by designing `split_manifest_header()` around literal-tab `${var%%	*}` / `${var#*	}` slicing.
+- Designed 4 linear TDD implementation units in `memory-bank/active/tasks.md` covering Finding 6 (in-shell manifest parsing & `remove` deduplication), Finding 3 reduced scope (`git_sync`/`sync_global_repo`/`get_repo_dir` wrapper cleanup preserving auto-pull), Finding 5 (single-pass commit `.mdc` index in `sync_all_modes`/`resolve_conflicts`/`file_exists_in_commit_mode`), and Findings 1 & 2 (single-pass `cmd_list` mode install index, positional-parameter tree renderer, and `_readlink_f` builtin cleanup), modifying zero existing tests.
 
 ## Next Step
-- Load `.cursor/skills/shared/niko/references/level2/level2-workflow.md` and execute the Level 2 Plan Phase.
+- Update `memory-bank/active/progress.md`, commit `chore: saving work before preflight phase`, and spawn the `/niko-preflight` subagent.

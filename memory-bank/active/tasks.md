@@ -8,10 +8,11 @@ Eliminate redundant subprocess forks, temporary file round-trips, repeated manif
 
 ### Intentional Bug-Fix Deltas Over Legacy Implementation
 
-Two edge-case behaviors improve as a direct consequence of replacing `grep` regexes and unquoted word-splitting with POSIX builtins (recorded per Preflight Advisory A6 so QA does not read them as regressions):
+Three edge-case behaviors improve as a direct consequence of replacing `grep` regexes, unquoted word-splitting, and misplaced stderr redirects with POSIX builtins (recorded per Preflight Advisory A6 and QA Advisory Q6):
 
 1. Manifest entry lookup and removal (`manifest_has_entry`, `add_manifest_entry_to_file`, `remove_manifest_entry_from_file`, `cmd_remove_*`, `migrate_from_opposite_mode`, `get_entity_installed_mode`) match literal lines instead of unescaped `grep "^${entry}$"` regular expressions (so `.` in `rules/foo.mdc` no longer matches `rules/fooXmdc`).
 2. `cmd_list` iterates catalog rules, commands, and rulesets via newline/positional-parameter splitting instead of unquoted `for x in ${list}`, preserving filenames containing spaces across all sections (not only standalone skills).
+3. On a catalog lacking a `rulesets/` directory, `cmd_list` no longer leaks `find: '.../rulesets': No such file or directory` to stderr (baseline placed `2>/dev/null` on `sort` rather than `find`).
 
 ## Test Plan (TDD)
 
@@ -70,7 +71,7 @@ Two edge-case behaviors improve as a direct consequence of replacing `grep` rege
 1. [x] Stub tests: Create `tests/integration/functions/test_conflict_file_index.test.sh` with empty `test_*` functions covering `build_commit_deploy_filename_index()` (emitting basenames of all single-file entries of any extension — including `.md` commands — plus basenames of all `*.mdc` regular files and symlinks recursively under directory entries, and handling missing/empty manifests), dual-mode `.md` command conflict resolution (`rules/do-thing.md` in both commit and local modes pruned from `LOCAL_MANIFEST_FILE` and excluded from `.cursor/commands/local/`), back-to-back `sync_all_modes()` staleness check when a conflicting `.mdc` rule is removed from `COMMIT_MANIFEST_FILE` while still in a local ruleset, and standalone `file_exists_in_commit_mode()` freshness outside `sync_all_modes()`.
 2. [x] Stub interface: Add documented POSIX stub `build_commit_deploy_filename_index()` (`bcdfi_` prefix, setting `BCDFI_FILES=""`) and `_SAM_COMMIT_FILES=""` global in `ai-rizz`.
 3. [x] Write tests and run red: Implement `tests/integration/functions/test_conflict_file_index.test.sh` and run `./tests/integration/functions/test_conflict_file_index.test.sh` to confirm the `build_commit_deploy_filename_index()` assertions fail RED against the stub.
-4. [x] Write code and run green: Implement `build_commit_deploy_filename_index()` emitting `${entry##*/}` for every `[ -f "${source_path}" ]` entry (any extension) plus `${match##*/}` from at most one `find "$@" \( -type f -o -type l \) -name "*.mdc"` across `[ -d "${source_path}" ]` entries; update `get_files_from_manifest()` to delegate to `build_commit_deploy_filename_index()`; refactor `resolve_conflicts()` and `remove_local_entries_deploying_file()` to scan local entries once against the precomputed commit filename set; and wire `_SAM_COMMIT_FILES` in `sync_all_modes()` (refreshed right before local-mode `sync_manifest_to_directory` so any commit-mode standalone relocate is reflected, and cleared to `""` before `sync_all_modes` returns so direct `file_exists_in_commit_mode()` calls remain fresh). Run `./tests/integration/functions/test_conflict_file_index.test.sh`, `./tests/integration/functions/test_conflict_resolution.test.sh`, `./tests/integration/functions/test_command_sync.test.sh`, `./tests/integration/functions/test_sync_operations.test.sh`, and `./tests/integration/test_cli_list_sync.test.sh` to verify green.
+4. [x] Write code and run green: Implement `build_commit_deploy_filename_index()` emitting `${entry##*/}` for every `[ -f "${source_path}" ]` entry (any extension) plus `${match##*/}` from at most one `find "$@" \( -type f -o -type l \) -name "*.mdc"` across `[ -d "${source_path}" ]` entries; delete now-uncalled `get_files_from_manifest()` and `remove_local_entries_deploying_file()` so `resolve_conflicts()` and `file_exists_in_commit_mode()` share `build_commit_deploy_filename_index()` as a single source of truth; refactor `resolve_conflicts()` to scan local entries once against the precomputed commit filename set; and wire `_SAM_COMMIT_FILES` in `sync_all_modes()` (refreshed right before local-mode `sync_manifest_to_directory` so any commit-mode standalone relocate is reflected, and cleared to `""` before `sync_all_modes` returns so direct `file_exists_in_commit_mode()` calls remain fresh). Run `./tests/integration/functions/test_conflict_file_index.test.sh`, `./tests/integration/functions/test_conflict_resolution.test.sh`, `./tests/integration/functions/test_command_sync.test.sh`, `./tests/integration/functions/test_sync_operations.test.sh`, and `./tests/integration/test_cli_list_sync.test.sh` to verify green.
 
 ### 4. Single-Pass `cmd_list` Install Index, Builtin Tree Renderer, and `_readlink_f` Builtins — executable [COMPLETE]
 
@@ -114,18 +115,18 @@ No new technology - validation not required. All changes use standard POSIX `sh`
 - [x] Pre-Mortem complete
 - [x] Preflight
 - [x] Build
-- [ ] QA (FAIL - Build must rerun to fix Q1 and Q2 below)
+- [ ] QA
 
-## QA Results
+## QA Results (Prior Run — Addressed in Build Rework)
 
-**Result:** FAIL. Build must rerun. The plan itself is sound, so Plan does not need to rerun.
+**Prior Result:** FAIL. Addressed Q1, Q2, and Advisories Q3, Q5, Q6 in Build rework; ready for QA re-run.
 
 Independently verified: `make test-integration` passes 37/37. `make test-unit` passes 6/8, and the 2 failures are the documented zsh suites (no `zsh` on this host).
 
 ### Must Fix Before Acceptance
 
-- [ ] **Q1 - Integrity/Regression (blocking): a failed cold clone permanently breaks init.** `git_sync()` and `sync_global_repo()` run `mkdir -p "${REPO_DIR%/*:-/}"` / `mkdir -p "${GLOBAL_REPO_DIR%/*:-/}"`. That is not a dirname-with-fallback: `%` treats `/*:-/` as a suffix pattern that never matches, so the expansion returns the full path and `mkdir` creates the clone destination itself. When `git clone` fails into a directory that already existed, git leaves that empty directory behind. The baseline removed it, because git created it. Every later run then sees `[ -d "${REPO_DIR}" ]` and takes the `git -C "${REPO_DIR}" pull` branch, which fails. Reproduced in `/tmp`: `ai-rizz init file:///nonexistent/repo --local` followed by `ai-rizz init <valid-url> --local` recovers on `09ea3f3` but fails on HEAD with "Failed to update repository" until the user deletes the cache directory by hand. Also, `git -C <empty dir> pull` searches upward for a repository, so if `~/.config` sits inside a dotfiles git repo it would pull that repo. Fix: `mkdir -p "${REPO_DIR%/*}"` and `mkdir -p "${GLOBAL_REPO_DIR%/*}"` (the existing `*/*` case guard already covers paths with no slash). Add regression tests to `tests/integration/functions/test_git_sync_wrappers.test.sh`: after a failed cold clone, `REPO_DIR` / `GLOBAL_REPO_DIR` must not exist, and a following `git_sync` / `sync_global_repo` with a valid URL must clone successfully. `test_cold_git_sync_and_sync_global_repo_create_parent_dirs` passed only because the bug creates the whole path.
-- [ ] **Q2 - YAGNI/DRY: dead, duplicated conflict logic.** `get_files_from_manifest()` and `remove_local_entries_deploying_file()` now have zero callers in `ai-rizz` or `tests/`. Both were called only from `resolve_conflicts()` / `file_exists_in_commit_mode()` on the baseline. `remove_local_entries_deploying_file()` was still rewritten, and its commit-wins pruning rule is now implemented a second time inline in `resolve_conflicts()`. Two copies of one rule, one of them unreachable, invite the next edit to land in the wrong copy. Delete both functions (`resolve_conflicts()` and `file_exists_in_commit_mode()` already use `build_commit_deploy_filename_index()` directly).
+- [x] **Q1 - Integrity/Regression (blocking): a failed cold clone permanently breaks init.** Fixed `git_sync()` and `sync_global_repo()` to strip any trailing slash (`${dir%/}`), compute `parent="${dir%/*}"`, and run `mkdir -p "${parent}"` only when `[ -n "${parent}" ] && [ "${parent}" != "${dir}" ]`, never pre-creating `${REPO_DIR}` or `${GLOBAL_REPO_DIR}`. Added `test_failed_cold_clone_leaves_no_cache_dir_and_allows_retry` in `tests/integration/functions/test_git_sync_wrappers.test.sh` (verified RED before fix, GREEN after fix across `git_sync`, `sync_global_repo`, and `cmd_init` retry).
+- [x] **Q2 - YAGNI/DRY: dead, duplicated conflict logic.** Deleted unused `get_files_from_manifest()` and `remove_local_entries_deploying_file()` from `ai-rizz`.
 
 ### Advisory
 

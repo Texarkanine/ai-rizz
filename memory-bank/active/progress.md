@@ -88,5 +88,19 @@ Speed up `ai-rizz` CLI actions (`list`, dual-mode `sync`/`resolve_conflicts`, gi
     - `${var%/*:-/}` is not "dirname with fallback": `%` treats `/*:-/` as a literal suffix pattern, so the expansion returns `var` unchanged
     - `git clone` cleans up a failed destination only if it created that directory itself; pre-creating the destination turns a transient clone failure into a permanent stuck state
 
+## 2026-12-13 - BUILD - COMPLETE
+
+* Work completed
+    - Fixed QA Q1 via TDD: added `test_failed_cold_clone_leaves_no_cache_dir_and_allows_retry` (verified RED across `git_sync`, `sync_global_repo`, and `cmd_init` retry), then updated `git_sync()` and `sync_global_repo()` to compute `parent="${dir%/*}"` and create only the parent directory
+    - Fixed QA Q2: deleted uncalled `get_files_from_manifest()` and `remove_local_entries_deploying_file()` so `build_commit_deploy_filename_index()` and `resolve_conflicts()` are the single conflict-resolution implementation
+    - Addressed QA Advisories Q3 (`read_manifest_header_line` + `print_invalid_manifest_format_error` unifying all 5 `Invalid manifest format` sites, tested via TDD), Q5 (non-self-oracle `cd -P && pwd` expected path in `_readlink_f` test), and Q6 (documented missing-`rulesets/` stderr noise suppression under Intentional Bug-Fix Deltas)
+    - Re-ran full `make test-integration` (37/37 passed), `make test-unit` (6/6 non-zsh suites passed), and `shellcheck --shell=sh` (zero warnings/notes on all modified code)
+* Decisions made
+    - Keep in-memory `case` newline splitting (QA Q4 optional) rather than `<<EOF` heredocs so loops avoid shell temp-fd creation under `/bin/sh`
+    - Record the cold-clone parent-only `mkdir -p` invariant in `.summem`
+* Insights
+    - Closing `< "${rmeff_local_manifest_file}"` before emitting the invalid-header error in `remove_manifest_entry_from_file` also eliminates ShellCheck `SC2094`
+
+
 
 

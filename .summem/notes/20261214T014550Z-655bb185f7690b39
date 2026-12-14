@@ -1,0 +1,1 @@
+git_sync/sync_global_repo cold-clone setup must mkdir -p only the parent dir (${dir%/*}), never the clone target dir itself: pre-creating the target dir prevents git from cleaning up on clone failure, leaving an empty dir that traps later runs in git -C pull.

@@ -168,6 +168,28 @@ test_remove_manifest_entry_upgrades_legacy_header_and_matches_literally() {
 	assertEquals "Literal non-matching entry rules/fooXmdc must survive removal of rules/foo.mdc" "rules/fooXmdc" "${remaining}"
 }
 
+# Verify read_manifest_header_line populates RMHL_HEADER on valid manifests and
+# emits the standard format error without exiting the shell on invalid manifests.
+test_read_manifest_header_line_validates_without_exiting() {
+	valid_file="${TEST_DIR}/rmhl_valid.skbd"
+	bad_file="${TEST_DIR}/rmhl_bad.skbd"
+	printf '  repo_url\t.cursor\trules\trulesets  \n' > "${valid_file}"
+	printf 'corrupt_header_without_tab\n' > "${bad_file}"
+
+	assertTrue "Valid manifest header should return 0" "read_manifest_header_line '${valid_file}'"
+	expected_trimmed=$(printf 'repo_url\t.cursor\trules\trulesets')
+	assertEquals "RMHL_HEADER should contain trimmed header line" "${expected_trimmed}" "${RMHL_HEADER}"
+
+	bad_rc=0
+	bad_err=$(read_manifest_header_line "${bad_file}" 2>&1) || bad_rc=$?
+	assertEquals "Invalid manifest header should return 1 in current shell" "1" "${bad_rc}"
+	echo "${bad_err}" | grep -q "Error: Invalid manifest format in ${bad_file}: First line must be 'source_repo<tab>target_dir'" || \
+		fail "Expected standard invalid format error, got: ${bad_err}"
+
+	assertFalse "Missing manifest should return 1 silently" "read_manifest_header_line '${TEST_DIR}/missing_rmhl.skbd'"
+	return 0
+}
+
 # Load and run shunit2
 # shellcheck disable=SC1090
 . "$(dirname "$0")/../../shunit2"

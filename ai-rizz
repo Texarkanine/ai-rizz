@@ -1013,6 +1013,66 @@ manifest_has_entry() {
 	return 1
 }
 
+# Print the standard invalid manifest format error message to stderr
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   $1 - Path to manifest file (required)
+#
+# Outputs:
+#   Stderr: Standard invalid manifest format error line
+#
+# Returns:
+#   0 always
+#
+print_invalid_manifest_format_error() {
+	printf '%b' "Error: Invalid manifest format in ${1}: First line must be 'source_repo<tab>target_dir'\n" >&2
+}
+
+# Read and validate manifest header line into RMHL_HEADER without exiting
+#
+# Reads line 1 of the manifest file in-process (default IFS trims leading
+# and trailing whitespace, matching read_manifest_metadata) and validates
+# that it contains at least one tab character. Prints the standard format
+# error to stderr and returns 1 on invalid header instead of exiting, so
+# callers in the current shell can handle or escalate the failure cleanly.
+#
+# Globals:
+#   RMHL_HEADER - Set to the trimmed header line on success, "" on failure
+#
+# Arguments:
+#   $1 - Path to manifest file (required)
+#
+# Outputs:
+#   Stderr: Error message if file exists with an invalid first line
+#
+# Returns:
+#   0 on success
+#   1 if file does not exist or first line lacks a tab
+#
+read_manifest_header_line() {
+	rmhl_manifest_file="$1"
+	RMHL_HEADER=""
+
+	if [ ! -f "${rmhl_manifest_file}" ]; then
+		return 1
+	fi
+
+	read -r RMHL_HEADER < "${rmhl_manifest_file}" || [ -n "${RMHL_HEADER}" ] || true
+	case "${RMHL_HEADER}" in
+		*'	'*)
+			return 0
+			;;
+		*)
+			print_invalid_manifest_format_error "${rmhl_manifest_file}"
+			RMHL_HEADER=""
+			return 1
+			;;
+	esac
+}
+
 # Read manifest metadata line from specified file
 #
 # Globals:
@@ -1036,19 +1096,11 @@ read_manifest_metadata() {
 		return 1
 	fi
 	
-	# Read first line (default IFS trims leading/trailing whitespace; guard EOF for unterminated line)
-	rmm_first_line=""
-	read -r rmm_first_line < "${rmm_manifest_file}" || [ -n "${rmm_first_line}" ] || true
+	if ! read_manifest_header_line "${rmm_manifest_file}"; then
+		exit 1
+	fi
 	
-	# Validate format
-	case "${rmm_first_line}" in
-		*'	'*) ;;
-		*)
-			error "Invalid manifest format in ${rmm_manifest_file}: First line must be 'source_repo<tab>target_dir'"
-			;;
-	esac
-	
-	printf '%s\n' "${rmm_first_line}"
+	printf '%s\n' "${RMHL_HEADER}"
 }
 
 # Read manifest entries from specified file
@@ -1179,28 +1231,32 @@ remove_manifest_entry_from_file() {
 	fi
 	
 	rmeff_entries=""
+	rmeff_metadata=""
 	{
-		rmeff_metadata=""
 		read -r rmeff_metadata || [ -n "${rmeff_metadata}" ] || true
 		case "${rmeff_metadata}" in
-			*'	'*) ;;
-			*)
-				printf "Error: Invalid manifest format in %s: First line must be 'source_repo<tab>target_dir'\n" "${rmeff_local_manifest_file}" >&2
-				error "Failed to read manifest metadata from ${rmeff_local_manifest_file}"
+			*'	'*)
+				while IFS= read -r rmeff_line || [ -n "${rmeff_line}" ]; do
+					if [ -n "${rmeff_line}" ] && [ "${rmeff_line}" != "${rmeff_entry}" ]; then
+						if [ -z "${rmeff_entries}" ]; then
+							rmeff_entries="${rmeff_line}"
+						else
+							rmeff_entries="${rmeff_entries}
+${rmeff_line}"
+						fi
+					fi
+				done
 				;;
 		esac
-
-		while IFS= read -r rmeff_line || [ -n "${rmeff_line}" ]; do
-			if [ -n "${rmeff_line}" ] && [ "${rmeff_line}" != "${rmeff_entry}" ]; then
-				if [ -z "${rmeff_entries}" ]; then
-					rmeff_entries="${rmeff_line}"
-				else
-					rmeff_entries="${rmeff_entries}
-${rmeff_line}"
-				fi
-			fi
-		done
 	} < "${rmeff_local_manifest_file}"
+
+	case "${rmeff_metadata}" in
+		*'	'*) ;;
+		*)
+			print_invalid_manifest_format_error "${rmeff_local_manifest_file}"
+			error "Failed to read manifest metadata from ${rmeff_local_manifest_file}"
+			;;
+	esac
 
 	split_manifest_header "${rmeff_metadata}"
 	
@@ -1277,22 +1333,11 @@ get_any_manifest_metadata() {
 parse_manifest_metadata() {
 	pmm_manifest_file="$1"
 	
-	if [ ! -f "${pmm_manifest_file}" ]; then
+	if ! read_manifest_header_line "${pmm_manifest_file}"; then
 		return 1
 	fi
 	
-	# Read metadata line in-process (default IFS trims leading/trailing whitespace)
-	pmm_metadata=""
-	read -r pmm_metadata < "${pmm_manifest_file}" || [ -n "${pmm_metadata}" ] || true
-	case "${pmm_metadata}" in
-		*'	'*) ;;
-		*)
-			printf "Error: Invalid manifest format in %s: First line must be 'source_repo<tab>target_dir'\n" "${pmm_manifest_file}" >&2
-			return 1
-			;;
-	esac
-	
-	split_manifest_header "${pmm_metadata}"
+	split_manifest_header "${RMHL_HEADER}"
 	
 	# Set global paths (identical across modes)
 	RULES_PATH="${SMH_RULES_PATH}"
@@ -1332,11 +1377,11 @@ git_sync() {
 
 	# Clone/update project repository
 	if [ ! -d "${REPO_DIR}" ]; then
-		case "${REPO_DIR}" in
-			*/*)
-				mkdir -p "${REPO_DIR%/*:-/}"
-				;;
-		esac
+		gs_dir="${REPO_DIR%/}"
+		gs_parent="${gs_dir%/*}"
+		if [ -n "${gs_parent}" ] && [ "${gs_parent}" != "${gs_dir}" ]; then
+			mkdir -p "${gs_parent}"
+		fi
 		if ! git clone "${gs_repo_url}" "${REPO_DIR}" >/dev/null; then
 			warn "Failed to clone repository: ${gs_repo_url} (repository unavailable or invalid URL)"
 			return 1
@@ -1381,11 +1426,11 @@ sync_global_repo() {
 
 	# Clone/update global repository
 	if [ ! -d "${GLOBAL_REPO_DIR}" ]; then
-		case "${GLOBAL_REPO_DIR}" in
-			*/*)
-				mkdir -p "${GLOBAL_REPO_DIR%/*:-/}"
-				;;
-		esac
+		sgr_dir="${GLOBAL_REPO_DIR%/}"
+		sgr_parent="${sgr_dir%/*}"
+		if [ -n "${sgr_parent}" ] && [ "${sgr_parent}" != "${sgr_dir}" ]; then
+			mkdir -p "${sgr_parent}"
+		fi
 		if ! git clone "${sgr_source_repo}" "${GLOBAL_REPO_DIR}" >/dev/null; then
 			warn "Failed to clone global repository: ${sgr_source_repo}"
 			return 1
@@ -1971,32 +2016,20 @@ warn_mode_transition() {
 get_target_directory() {
 	# Try commit manifest first
 	if [ -f "${COMMIT_MANIFEST_FILE}" ]; then
-		gtd_metadata=""
-		read -r gtd_metadata < "${COMMIT_MANIFEST_FILE}" || [ -n "${gtd_metadata}" ] || true
-		case "${gtd_metadata}" in
-			*'	'*) ;;
-			*)
-				printf "Error: Invalid manifest format in %s: First line must be 'source_repo<tab>target_dir'\n" "${COMMIT_MANIFEST_FILE}" >&2
-				error "Failed to read commit manifest metadata"
-				;;
-		esac
-		split_manifest_header "${gtd_metadata}"
+		if ! read_manifest_header_line "${COMMIT_MANIFEST_FILE}"; then
+			error "Failed to read commit manifest metadata"
+		fi
+		split_manifest_header "${RMHL_HEADER}"
 		printf '%s\n' "${SMH_TARGET_DIR}"
 		return 0
 	fi
 	
 	# Try local manifest
 	if [ -f "${LOCAL_MANIFEST_FILE}" ]; then
-		gtd_metadata=""
-		read -r gtd_metadata < "${LOCAL_MANIFEST_FILE}" || [ -n "${gtd_metadata}" ] || true
-		case "${gtd_metadata}" in
-			*'	'*) ;;
-			*)
-				printf "Error: Invalid manifest format in %s: First line must be 'source_repo<tab>target_dir'\n" "${LOCAL_MANIFEST_FILE}" >&2
-				error "Failed to read local manifest metadata"
-				;;
-		esac
-		split_manifest_header "${gtd_metadata}"
+		if ! read_manifest_header_line "${LOCAL_MANIFEST_FILE}"; then
+			error "Failed to read local manifest metadata"
+		fi
+		split_manifest_header "${RMHL_HEADER}"
 		printf '%s\n' "${SMH_TARGET_DIR}"
 		return 0
 	fi
@@ -2259,105 +2292,6 @@ ${bcdfi_base}"
 
 	return 0
 }
-
-# Get all .mdc files that would be deployed by a manifest
-#
-# Core function for conflict resolution - determines which individual files
-# would be deployed by expanding rulesets into their component files.
-# Returns just filenames (not paths) for file-level conflict detection.
-#
-# Globals:
-#   REPO_DIR - Repository directory for resolving entries
-#
-# Arguments:
-#   $1 - Manifest file path
-#
-# Outputs:
-#   Stdout: One filename per line (just filename, not full path)
-#
-# Returns:
-#   0 on success
-#   1 if manifest file doesn't exist
-#
-get_files_from_manifest() {
-	gffm_manifest_file="$1"
-
-	if ! build_commit_deploy_filename_index "${gffm_manifest_file}"; then
-		return 1
-	fi
-
-	if [ -n "${BCDFI_FILES}" ]; then
-		printf '%s\n' "${BCDFI_FILES}"
-	fi
-	return 0
-}
-
-# Remove local manifest entries that would deploy the given filename
-#
-# Handles complex conflict resolution logic for partial ruleset conflicts.
-# For individual rules, removes the conflicting entry. For rulesets, only
-# removes if the exact same ruleset exists in commit mode - otherwise
-# preserves the local ruleset and lets sync handle file-level conflicts.
-#
-# This preserves user intent: if they have a local ruleset with extra rules,
-# don't remove the whole thing just because one file conflicts.
-#
-# Globals:
-#   LOCAL_MANIFEST_FILE - Local manifest to modify
-#   COMMIT_MANIFEST_FILE - Commit manifest to check for exact matches
-#   REPO_DIR - Repository directory for resolving paths
-#
-# Arguments:
-#   $1 - Filename that would conflict
-#
-# Outputs:
-#   None
-#
-# Returns:
-#   0 always
-#
-remove_local_entries_deploying_file() {
-	rledf_filename="$1"
-
-	rledf_local_entries=$(read_manifest_entries "${LOCAL_MANIFEST_FILE}" 2>/dev/null || true)
-	rledf_rest="${rledf_local_entries}"
-
-	while [ -n "${rledf_rest}" ]; do
-		case "${rledf_rest}" in
-			*'
-'*)
-				rledf_entry="${rledf_rest%%
-*}"
-				rledf_rest="${rledf_rest#*
-}"
-				;;
-			*)
-				rledf_entry="${rledf_rest}"
-				rledf_rest=""
-				;;
-		esac
-		[ -n "${rledf_entry}" ] || continue
-
-		rledf_source_path="${REPO_DIR}/${rledf_entry}"
-		if [ -f "${rledf_source_path}" ]; then
-			if [ "${rledf_source_path##*/}" = "${rledf_filename}" ]; then
-				remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${rledf_entry}"
-			fi
-		elif [ -d "${rledf_source_path}" ]; then
-			# Partial ruleset conflicts stay in LOCAL_MANIFEST_FILE; only an exact
-			# ruleset match also present in COMMIT_MANIFEST_FILE is pruned here.
-			if manifest_has_entry "${COMMIT_MANIFEST_FILE}" "${rledf_entry}"; then
-				rledf_match=$(find "${rledf_source_path}" \( -type f -o -type l \) -name "${rledf_filename}" 2>/dev/null || true)
-				if [ -n "${rledf_match}" ]; then
-					remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${rledf_entry}"
-				fi
-			fi
-		fi
-	done
-	return 0
-}
-
-
 
 # Detect and resolve conflicts between commit and local modes
 #

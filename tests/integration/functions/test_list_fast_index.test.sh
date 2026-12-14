@@ -202,7 +202,8 @@ test_readlink_f_resolves_nested_symlinks_without_expr() {
 	ln -s "real_dir/nested/target.txt" "${chain_dir}/hop1"
 	ln -s "${chain_dir}/hop1" "${chain_dir}/hop2"
 
-	expected_path=$(_readlink_f "${chain_dir}/hop2")
+	expected_dir=$(cd -P "${chain_dir}/real_dir/nested" && pwd)
+	expected_path="${expected_dir}/target.txt"
 
 	# Restrict PATH to a stub bin containing only ls (omitting expr)
 	stub_bin="${TEST_DIR}/stub_bin_rlf"

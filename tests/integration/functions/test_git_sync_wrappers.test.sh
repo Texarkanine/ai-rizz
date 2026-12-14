@@ -126,5 +126,45 @@ test_cmd_list_autopulls_new_upstream_commit() {
 	return 0
 }
 
+# Verify a failed cold clone leaves no empty cache directory behind and a subsequent
+# retry with a valid repository URL clones cleanly instead of failing in git pull.
+test_failed_cold_clone_leaves_no_cache_dir_and_allows_retry() {
+	init_global_paths
+	bad_url="file://${TEST_DIR}/nonexistent_upstream_repo"
+	valid_url="file://${TEST_DIR}/${TEST_SOURCE_REPO}"
+
+	REPO_DIR="${TEST_DIR}/retry_cache/project/repo"
+	GLOBAL_REPO_DIR="${TEST_DIR}/retry_cache/global/repo"
+
+	# 1. Project git_sync: failed cold clone must NOT leave REPO_DIR behind
+	assertFalse "Cold git_sync with bad URL must fail" "git_sync '${bad_url}' 2>/dev/null"
+	assertFalse "Failed cold git_sync must not leave REPO_DIR directory behind" "[ -d '${REPO_DIR}' ]"
+	assertTrue "Subsequent git_sync with valid URL must recover and clone" "git_sync '${valid_url}'"
+	assertTrue "Recovered project clone must contain rule1.mdc" "[ -f '${REPO_DIR}/rules/rule1.mdc' ]"
+
+	# 2. Global sync_global_repo: failed cold clone must NOT leave GLOBAL_REPO_DIR behind
+	printf '%s\t.cursor/rules\trules\trulesets\n' "${bad_url}" > "${GLOBAL_MANIFEST_FILE}"
+	assertFalse "Cold sync_global_repo with bad URL must fail" "sync_global_repo 2>/dev/null"
+	assertFalse "Failed cold sync_global_repo must not leave GLOBAL_REPO_DIR behind" "[ -d '${GLOBAL_REPO_DIR}' ]"
+
+	printf '%s\t.cursor/rules\trules\trulesets\n' "${valid_url}" > "${GLOBAL_MANIFEST_FILE}"
+	assertTrue "Subsequent sync_global_repo with valid URL must recover and clone" "sync_global_repo"
+	assertTrue "Recovered global clone must contain rule1.mdc" "[ -f '${GLOBAL_REPO_DIR}/rules/rule1.mdc' ]"
+
+	# 3. End-to-end cmd_init retry after a typoed repository URL (with no active global mode)
+	rm -f "${GLOBAL_MANIFEST_FILE}"
+	REPO_DIR="${TEST_DIR}/retry_init/app/repo"
+	init_bad_rc=0
+	(cmd_init "${bad_url}" -d "${TEST_TARGET_DIR}" --local >/dev/null 2>&1) || init_bad_rc=$?
+	assertNotEquals "cmd_init with bad URL must exit non-zero" "0" "${init_bad_rc}"
+	assertFalse "Failed cmd_init must not leave empty REPO_DIR behind" "[ -d '${REPO_DIR}' ]"
+
+	init_good_rc=0
+	(cmd_init "${valid_url}" -d "${TEST_TARGET_DIR}" --local >/dev/null 2>&1) || init_good_rc=$?
+	assertEquals "Retrying cmd_init with valid URL must succeed" "0" "${init_good_rc}"
+	assertTrue "Local manifest should be created after retry" "[ -f '${LOCAL_MANIFEST_FILE}' ]"
+	assertTrue "Project cache rule1.mdc should exist after retry" "[ -f '${REPO_DIR}/rules/rule1.mdc' ]"
+}
+
 # shellcheck disable=SC1090
 . "$(dirname "$0")/../../../shunit2"

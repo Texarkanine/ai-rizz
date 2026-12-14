@@ -93,11 +93,14 @@ UNINSTALLED_GLYPH="○"
 get_repo_dir() {
 	# Use git root directory name as project name, fallback to current directory
 	if grd_git_root=$(git rev-parse --show-toplevel 2>/dev/null); then
-		grd_project_name=$(basename "${grd_git_root}")
+		grd_project_name="${grd_git_root##*/}"
 	else
-		grd_project_name=$(basename "$(pwd)")
+		grd_project_name="${PWD##*/}"
 	fi
-	echo "${CONFIG_DIR}/repos/${grd_project_name}/repo"
+	if [ -z "${grd_project_name}" ]; then
+		grd_project_name="/"
+	fi
+	printf '%s/repos/%s/repo\n' "${CONFIG_DIR}" "${grd_project_name}"
 }
 
 # Get global mode repository directory (fixed cache path)
@@ -1325,25 +1328,27 @@ parse_manifest_metadata() {
 #   1 on failure (network issues, invalid URL, permissions)
 #
 git_sync() {
-  gs_repo_url="${1}"
-  
-  # Ensure config directory exists
-  mkdir -p "$(dirname "${REPO_DIR}")"
-  
-  # Clone/update project repository
-  if [ ! -d "${REPO_DIR}" ]; then
-	if ! git clone "${gs_repo_url}" "${REPO_DIR}" >/dev/null; then
-	  warn "Failed to clone repository: ${gs_repo_url} (repository unavailable or invalid URL)"
-	  return 1
+	gs_repo_url="$1"
+
+	# Clone/update project repository
+	if [ ! -d "${REPO_DIR}" ]; then
+		case "${REPO_DIR}" in
+			*/*)
+				mkdir -p "${REPO_DIR%/*:-/}"
+				;;
+		esac
+		if ! git clone "${gs_repo_url}" "${REPO_DIR}" >/dev/null; then
+			warn "Failed to clone repository: ${gs_repo_url} (repository unavailable or invalid URL)"
+			return 1
+		fi
+	else
+		if ! git -C "${REPO_DIR}" pull >/dev/null; then
+			warn "Failed to update repository: ${gs_repo_url} (repository unavailable or network issue)"
+			return 1
+		fi
 	fi
-  else
-	if ! (cd "${REPO_DIR}" && git pull >/dev/null); then
-	  warn "Failed to update repository: ${gs_repo_url} (repository unavailable or network issue)"
-	  return 1
-	fi
-  fi
-  
-  return 0
+
+	return 0
 }
 
 # Sync global mode's source repository
@@ -1368,28 +1373,30 @@ git_sync() {
 sync_global_repo() {
 	# Get global source repo from manifest
 	sgr_source_repo=$(get_global_source_repo)
-	
+
 	if [ -z "${sgr_source_repo}" ]; then
 		warn "Global mode is not initialized. Run 'ai-rizz init <repo> --global' to set up global mode."
 		return 1
 	fi
-	
-	# Ensure global cache directory exists
-	mkdir -p "$(dirname "${GLOBAL_REPO_DIR}")"
-	
+
 	# Clone/update global repository
 	if [ ! -d "${GLOBAL_REPO_DIR}" ]; then
+		case "${GLOBAL_REPO_DIR}" in
+			*/*)
+				mkdir -p "${GLOBAL_REPO_DIR%/*:-/}"
+				;;
+		esac
 		if ! git clone "${sgr_source_repo}" "${GLOBAL_REPO_DIR}" >/dev/null; then
 			warn "Failed to clone global repository: ${sgr_source_repo}"
 			return 1
 		fi
 	else
-		if ! (cd "${GLOBAL_REPO_DIR}" && git pull >/dev/null); then
+		if ! git -C "${GLOBAL_REPO_DIR}" pull >/dev/null; then
 			warn "Failed to update global repository: ${sgr_source_repo}"
 			return 1
 		fi
 	fi
-	
+
 	return 0
 }
 

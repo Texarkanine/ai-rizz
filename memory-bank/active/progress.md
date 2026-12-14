@@ -145,6 +145,17 @@ Speed up `ai-rizz` CLI actions (`list`, dual-mode `sync`/`resolve_conflicts`, gi
 * Insights
     - Level 1 Wrap-Up specifically supports rework of an earlier Level 2+ cycle (`Run /niko-archive to archive the whole task`)
 
+## 2026-12-14 - BUILD - COMPLETE
+
+* Work completed
+    - Updated `test_manifest_has_entry_exact_and_dot_literal` (Item 9) and `test_read_manifest_header_line_validates_without_exiting` (Item 10) in `tests/unit/test_manifest_parsing.test.sh`
+    - Updated `test_cmd_list_fresh_after_manifest_mutations_in_same_shell` (Item 12) in `tests/integration/functions/test_list_fast_index.test.sh` to invoke `cmd_list --all > "${list_out_file}"` in the current shell without `$(...)` subshells
+    - Verified all 3 test assertions fail RED on `/tmp` mutations and pass GREEN across `make test-integration` (37/37), `make test-unit` (6/6 non-zsh), and `shellcheck --shell=sh`
+* Decisions made
+    - Keep `ai-rizz` production code untouched since all 3 actionable PR #56 items were test-assertion gaps
+* Insights
+    - In POSIX shell tests of sourced stateful functions, `out=$(fn)` silently isolates side effects in a subshell; redirecting `fn > file` in the test shell is essential whenever cross-call state persistence is under test
+
 
 
 

@@ -71,7 +71,15 @@ test_manifest_has_entry_exact_and_dot_literal() {
 	printf 'repo\t.cursor\trules\trulesets\nrules/foo.mdc\nrules/bar.md\n' > "${manifest_file}"
 
 	assertTrue "Exact entry rules/foo.mdc should match" "manifest_has_entry '${manifest_file}' 'rules/foo.mdc'"
-	assertFalse "Dot must not match arbitrary char in rules/fooXmdc" "manifest_has_entry '${manifest_file}' 'rules/fooXmdc'"
+	assertFalse "Different entry rules/fooXmdc must not match rules/foo.mdc" "manifest_has_entry '${manifest_file}' 'rules/fooXmdc'"
+
+	# Put the non-dot character in the manifest and '.' in the query so a regex
+	# lookup (grep "^${query}$") would falsely match while literal '=' rejects it.
+	regex_trap_manifest="${TEST_DIR}/regex_trap.skbd"
+	printf 'repo\t.cursor\trules\trulesets\nrules/fooXmdc\n' > "${regex_trap_manifest}"
+	assertFalse "Query dot in rules/foo.mdc must not regex-match rules/fooXmdc" \
+		"manifest_has_entry '${regex_trap_manifest}' 'rules/foo.mdc'"
+
 	assertFalse "Missing file should return 1" "manifest_has_entry '${TEST_DIR}/does-not-exist.skbd' 'rules/foo.mdc'"
 	return 0
 }
@@ -180,9 +188,17 @@ test_read_manifest_header_line_validates_without_exiting() {
 	expected_trimmed=$(printf 'repo_url\t.cursor\trules\trulesets')
 	assertEquals "RMHL_HEADER should contain trimmed header line" "${expected_trimmed}" "${RMHL_HEADER}"
 
-	bad_rc=0
-	bad_err=$(read_manifest_header_line "${bad_file}" 2>&1) || bad_rc=$?
-	assertEquals "Invalid manifest header should return 1 in current shell" "1" "${bad_rc}"
+	# Run inside an isolated subshell that prints a post-call marker so an
+	# accidental 'exit 1' inside read_manifest_header_line fails the marker check
+	# without aborting the shunit2 runner.
+	bad_err_file="${TEST_DIR}/rmhl_bad.err"
+	bad_probe=$(
+		probe_rc=0
+		read_manifest_header_line "${bad_file}" 2>"${bad_err_file}" || probe_rc=$?
+		printf 'RETURNED:%s\n' "${probe_rc}"
+	)
+	assertEquals "Invalid manifest header must return 1 rather than exit" "RETURNED:1" "${bad_probe}"
+	bad_err=$(cat "${bad_err_file}")
 	echo "${bad_err}" | grep -q "Error: Invalid manifest format in ${bad_file}: First line must be 'source_repo<tab>target_dir'" || \
 		fail "Expected standard invalid format error, got: ${bad_err}"
 

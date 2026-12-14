@@ -129,26 +129,35 @@ test_cmd_list_fresh_after_manifest_mutations_in_same_shell() {
 	cmd_init "${TEST_SOURCE_REPO}" -d "${TEST_TARGET_DIR}" --commit >/dev/null
 	cmd_init "${TEST_SOURCE_REPO}" -d ".cursor/rules" --global >/dev/null
 
+	# Invoke cmd_list directly in the current shell (redirecting to a file rather
+	# than $(cmd_list ...)) so shell-level globals persist across calls and any
+	# stale in-memory index bug is exposed.
+	list_out_file="${TEST_DIR}/cmd_list_fresh.out"
+
 	cmd_add_rule "rule1.mdc" --global >/dev/null
-	out1=$(cmd_list --all)
+	cmd_list --all > "${list_out_file}"
+	out1=$(cat "${list_out_file}")
 	echo "${out1}" | grep -q "  ${GLOBAL_GLYPH} rule1.mdc" || \
 		fail "Expected global glyph on rule1.mdc; got: ${out1}"
 
 	# Override in local mode (local > global)
 	add_manifest_entry_to_file "${LOCAL_MANIFEST_FILE}" "rules/rule1.mdc"
-	out2=$(cmd_list --all)
+	cmd_list --all > "${list_out_file}"
+	out2=$(cat "${list_out_file}")
 	echo "${out2}" | grep -q "  ${LOCAL_GLYPH} rule1.mdc" || \
 		fail "Expected local glyph on rule1.mdc after local manifest edit; got: ${out2}"
 
 	# Override in commit mode (commit > local > global)
 	add_manifest_entry_to_file "${COMMIT_MANIFEST_FILE}" "rules/rule1.mdc"
-	out3=$(cmd_list --all)
+	cmd_list --all > "${list_out_file}"
+	out3=$(cat "${list_out_file}")
 	echo "${out3}" | grep -q "  ${COMMITTED_GLYPH} rule1.mdc" || \
 		fail "Expected committed glyph on rule1.mdc after commit manifest edit; got: ${out3}"
 
 	# Remove from commit mode -> falls back to local immediately
 	remove_manifest_entry_from_file "${COMMIT_MANIFEST_FILE}" "rules/rule1.mdc"
-	out4=$(cmd_list --all)
+	cmd_list --all > "${list_out_file}"
+	out4=$(cat "${list_out_file}")
 	echo "${out4}" | grep -q "  ${LOCAL_GLYPH} rule1.mdc" || \
 		fail "Expected fallback to local glyph on rule1.mdc after commit removal; got: ${out4}"
 	return 0

@@ -1,11 +1,11 @@
 # Active Context
 
 ## Current Task: speedup-giesen-cli-actions
-**Phase:** COMPLEXITY-ANALYSIS - COMPLETE
+**Phase:** BUILD - COMPLETE (Level 1 Rework)
 
 ## What Was Done
-- Initiated rework on `speedup-giesen-cli-actions` following PR #56 review feedback evaluation.
-- Classified rework cycle as **Level 1 (Quick Bug Fix)**: isolated test-assertion fixes in two test files (`tests/unit/test_manifest_parsing.test.sh` and `tests/integration/functions/test_list_fast_index.test.sh`), GitHub PR review replies/thread resolutions, branch push, and two follow-up GitHub issues for sunsetting legacy compatibility layers (`2-col` manifest headers and `--hook-based-ignore`).
+- Fixed all 3 actionable PR #56 test-toothiness items (`#9`, `#10`, `#12`) in `tests/unit/test_manifest_parsing.test.sh` and `tests/integration/functions/test_list_fast_index.test.sh`.
+- Verified each updated assertion fails RED against its targeted `/tmp` production mutation (`grep` dot regex, `exit 1` in `read_manifest_header_line`, and stale cached `cmd_list` index globals) and passes GREEN against `ai-rizz` (`37/37` integration suites, `6/6` non-zsh unit suites, `0` ShellCheck warnings).
 
 ## Next Step
-- Load the Level 1 workflow and execute the Build phase.
+- Run Level 1 QA phase via `/niko-qa` subagent, then complete Wrap-Up, reply/resolve PR #56 review items, push to `origin/faster`, and open the two legacy-sunset GitHub issues.

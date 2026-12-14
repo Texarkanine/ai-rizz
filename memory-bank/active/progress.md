@@ -41,3 +41,15 @@ Speed up `ai-rizz` CLI actions (`list`, dual-mode `sync`/`resolve_conflicts`, gi
     - `copy_entry_to_target` calls `file_exists_in_commit_mode` before `is_command` routing, so commit-wins silently covers commands and no existing suite tests it
     - `read -r x < f || x=""` erases a final unterminated line; use `|| [ -n "${x}" ]`
 
+## 2026-12-13 - PLAN - COMPLETE
+
+* Work completed
+    - Re-planned `memory-bank/active/tasks.md` to resolve both Preflight fixable findings and fold in Advisories A1–A6 plus `/tmp` side-by-side differential verification against `09ea3f3:ai-rizz`
+* Decisions made
+    - Keep full `get_files_from_manifest` coverage in `build_commit_deploy_filename_index` (all single-file basenames including `.md` commands, plus recursive `*.mdc` under directory entries) and test dual-mode `.md` command conflict resolution
+    - Place `test_git_sync_wrappers.test.sh`, `test_conflict_file_index.test.sh`, and `test_list_fast_index.test.sh` under `tests/integration/functions/` per `systemPatterns.md`
+    - Preserve `${slink##*/}` = `${rel##*/}` and `cl_repo_dir` anchoring in `build_mode_installed_index`, and use `var=""; read -r var < f || [ -n "${var}" ] || true` so unterminated lines are never wiped
+* Insights
+    - Documenting the two natural bug-fix improvements (literal manifest line matching vs unescaped regex `.`, and space-safe `cmd_list` iteration) upfront keeps semantic QA and differential testing aligned
+
+

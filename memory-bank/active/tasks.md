@@ -114,4 +114,23 @@ No new technology - validation not required. All changes use standard POSIX `sh`
 - [x] Pre-Mortem complete
 - [x] Preflight
 - [x] Build
-- [ ] QA
+- [ ] QA (FAIL - Build must rerun to fix Q1 and Q2 below)
+
+## QA Results
+
+**Result:** FAIL. Build must rerun. The plan itself is sound, so Plan does not need to rerun.
+
+Independently verified: `make test-integration` passes 37/37. `make test-unit` passes 6/8, and the 2 failures are the documented zsh suites (no `zsh` on this host).
+
+### Must Fix Before Acceptance
+
+- [ ] **Q1 - Integrity/Regression (blocking): a failed cold clone permanently breaks init.** `git_sync()` and `sync_global_repo()` run `mkdir -p "${REPO_DIR%/*:-/}"` / `mkdir -p "${GLOBAL_REPO_DIR%/*:-/}"`. That is not a dirname-with-fallback: `%` treats `/*:-/` as a suffix pattern that never matches, so the expansion returns the full path and `mkdir` creates the clone destination itself. When `git clone` fails into a directory that already existed, git leaves that empty directory behind. The baseline removed it, because git created it. Every later run then sees `[ -d "${REPO_DIR}" ]` and takes the `git -C "${REPO_DIR}" pull` branch, which fails. Reproduced in `/tmp`: `ai-rizz init file:///nonexistent/repo --local` followed by `ai-rizz init <valid-url> --local` recovers on `09ea3f3` but fails on HEAD with "Failed to update repository" until the user deletes the cache directory by hand. Also, `git -C <empty dir> pull` searches upward for a repository, so if `~/.config` sits inside a dotfiles git repo it would pull that repo. Fix: `mkdir -p "${REPO_DIR%/*}"` and `mkdir -p "${GLOBAL_REPO_DIR%/*}"` (the existing `*/*` case guard already covers paths with no slash). Add regression tests to `tests/integration/functions/test_git_sync_wrappers.test.sh`: after a failed cold clone, `REPO_DIR` / `GLOBAL_REPO_DIR` must not exist, and a following `git_sync` / `sync_global_repo` with a valid URL must clone successfully. `test_cold_git_sync_and_sync_global_repo_create_parent_dirs` passed only because the bug creates the whole path.
+- [ ] **Q2 - YAGNI/DRY: dead, duplicated conflict logic.** `get_files_from_manifest()` and `remove_local_entries_deploying_file()` now have zero callers in `ai-rizz` or `tests/`. Both were called only from `resolve_conflicts()` / `file_exists_in_commit_mode()` on the baseline. `remove_local_entries_deploying_file()` was still rewritten, and its commit-wins pruning rule is now implemented a second time inline in `resolve_conflicts()`. Two copies of one rule, one of them unreachable, invite the next edit to land in the wrong copy. Delete both functions (`resolve_conflicts()` and `file_exists_in_commit_mode()` already use `build_commit_deploy_filename_index()` directly).
+
+### Advisory
+
+- **Q3 - DRY:** The in-shell header read plus a hand-copied `printf "Error: Invalid manifest format in %s: ..."` (which mirrors `read_manifest_metadata` + `error()`) is repeated in `remove_manifest_entry_from_file()`, `parse_manifest_metadata()`, and twice in `get_target_directory()`. One in-shell helper, for example one that sets a result variable and returns 1 after printing the message, would remove four copies of the message text and the `%b`-vs-`%s` formatting drift from `error()`.
+- **Q4 - KISS:** The manual `case "${rest}" in *'<newline>'*) x="${rest%%<newline>*}" ...` newline-splitting loop appears about 10 times. It is correct and needs no subprocess, but `while IFS= read -r x; do ...; done <<EOF` with `${var}` in the heredoc is also in-shell and much shorter. Optional.
+- **Q5 - Test quality:** `test_readlink_f_resolves_nested_symlinks_without_expr` computes `expected_path` with `_readlink_f` itself, the function under test, so it is its own oracle. Assert the literal resolved path (`cd -P` of `${chain_dir}/real_dir/nested` + `/target.txt`) instead.
+- **Q6 - Undocumented benign delta:** On a catalog without a `rulesets/` directory, the baseline `cmd_list` leaked `find: '.../rulesets': No such file or directory` to stderr because `2>/dev/null` was on `sort`, not `find`. HEAD fixes this. It is an improvement, but add it to "Intentional Bug-Fix Deltas" so the "byte-identical stderr" claim stays accurate.
+- **Q7 - Test design (accepted at Preflight):** The restricted-`PATH` zero-fork tests are implementation-shape guards. They go red only when someone reintroduces `basename`/`dirname`/`mkdir`/`expr`, not when user-visible behavior breaks. They are kept as deliberate performance guards, commented as such. No action needed.

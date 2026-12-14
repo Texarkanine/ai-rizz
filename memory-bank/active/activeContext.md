@@ -1,7 +1,7 @@
 # Active Context
 
 ## Current Task: speedup-giesen-cli-actions
-**Phase:** BUILD - COMPLETE
+**Phase:** QA - COMPLETE (FAIL)
 
 ## Files Created or Modified
 - Modified: `/home/mobaxterm/worktrees/Texarkanine/ai-rizz/ai-rizz-faster/ai-rizz`
@@ -35,4 +35,4 @@
   - `remove rule --local` (dual+global): `608.4 ms` → `300.7 ms` (**2.0x faster**)
 
 ## Next Step
-- Transition to Level 2 QA phase (`/niko-qa` via subagent).
+- QA FAILED: rerun `/niko-build` to fix Q1 (failed cold clone leaves an empty cache dir because `${REPO_DIR%/*:-/}` / `${GLOBAL_REPO_DIR%/*:-/}` expand to the full path; use `${dir%/*}` and add failed-clone-retry regression tests) and Q2 (delete dead `get_files_from_manifest()` / `remove_local_entries_deploying_file()`), then rerun `/niko-qa`. See "QA Results" in `tasks.md`.

@@ -75,5 +75,18 @@ Speed up `ai-rizz` CLI actions (`list`, dual-mode `sync`/`resolve_conflicts`, gi
 * Insights
     - Cutting per-item subprocess forks and tempfiles dropped `ai-rizz list` from `~1.90s–1.95s` to `~84–87ms` (**22.5x–22.6x faster**) in dual+global mode and `~630–843ms` to `~45–59ms` (**13.9x–14.3x faster**) in global-only mode, and sped up dual+global `sync`/`add`/`remove` by **~2.0x**
 
+## 2026-12-13 - QA - COMPLETE (FAIL)
+
+* Work completed
+    - Semantic review of the full `09ea3f3..HEAD` diff of `ai-rizz` and the 4 new test suites against the Level 2 plan
+    - Independently re-ran `make test-integration` (37/37 pass) and `make test-unit` (6/8; the 2 failures are the documented zsh suites)
+    - Reproduced a user-visible regression in an isolated `/tmp` sandbox, side by side with `09ea3f3:ai-rizz`
+* Decisions made
+    - FAIL: Build must rerun. Q1 (blocking): `mkdir -p "${REPO_DIR%/*:-/}"` creates the clone destination itself, so a failed cold clone leaves an empty cache directory and every later `init` with a valid URL fails until the user deletes it by hand. Q2: `get_files_from_manifest()` and `remove_local_entries_deploying_file()` are now dead code that duplicates the inline `resolve_conflicts()` logic. Delete both.
+    - Advisories Q3–Q7 are recorded in `tasks.md` (duplicated header-error printf, repeated newline-split loop, self-oracle `_readlink_f` test, undocumented stderr-noise fix, zero-fork guards accepted)
+* Insights
+    - `${var%/*:-/}` is not "dirname with fallback": `%` treats `/*:-/` as a literal suffix pattern, so the expansion returns `var` unchanged
+    - `git clone` cleans up a failed destination only if it created that directory itself; pre-creating the destination turns a transient clone failure into a permanent stuck state
+
 
 

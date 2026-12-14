@@ -2169,6 +2169,97 @@ needs_lazy_init() {
 # Conflict Resolution Utilities
 # =============================
 
+# Transient commit-mode deploy filename set populated only during sync_all_modes
+_SAM_COMMIT_FILES=""
+_SAM_COMMIT_FILES_READY="false"
+
+# Build newline-separated list of filenames deployed by a manifest
+#
+# Collects basenames of all single-file entries (any extension, including .md
+# commands and .mdc rules) in-process plus basenames of all *.mdc regular files
+# and symlinks recursively under directory entries via at most one guarded find
+# invocation. Sets BCDFI_FILES in the current shell.
+#
+# Globals:
+#   REPO_DIR - Repository directory for resolving manifest entries
+#   BCDFI_FILES - Set to newline-separated basenames (empty when none)
+#
+# Arguments:
+#   $1 - Manifest file path (required)
+#
+# Outputs:
+#   None
+#
+# Returns:
+#   0 on success
+#   1 if manifest file does not exist
+#
+build_commit_deploy_filename_index() {
+	bcdfi_manifest_file="$1"
+	BCDFI_FILES=""
+
+	if [ ! -f "${bcdfi_manifest_file}" ]; then
+		return 1
+	fi
+
+	bcdfi_repo_dir="${REPO_DIR}"
+	# Clear function-local positional parameters to accumulate directory entries
+	set --
+
+	{
+		bcdfi_header=""
+		IFS= read -r bcdfi_header || [ -n "${bcdfi_header}" ] || return 0
+		while IFS= read -r bcdfi_entry || [ -n "${bcdfi_entry}" ]; do
+			if [ -n "${bcdfi_entry}" ]; then
+				bcdfi_source_path="${bcdfi_repo_dir}/${bcdfi_entry}"
+				if [ -f "${bcdfi_source_path}" ]; then
+					bcdfi_base="${bcdfi_source_path##*/}"
+					if [ -z "${BCDFI_FILES}" ]; then
+						BCDFI_FILES="${bcdfi_base}"
+					else
+						BCDFI_FILES="${BCDFI_FILES}
+${bcdfi_base}"
+					fi
+				elif [ -d "${bcdfi_source_path}" ]; then
+					set -- "$@" "${bcdfi_source_path}"
+				fi
+			fi
+		done
+	} < "${bcdfi_manifest_file}"
+
+	# Guard against zero directory paths (GNU find with no path operands scans '.')
+	if [ $# -gt 0 ]; then
+		bcdfi_dir_matches=$(find "$@" \( -type f -o -type l \) -name "*.mdc" 2>/dev/null || true)
+		bcdfi_rest="${bcdfi_dir_matches}"
+		while [ -n "${bcdfi_rest}" ]; do
+			case "${bcdfi_rest}" in
+				*'
+'*)
+					bcdfi_match="${bcdfi_rest%%
+*}"
+					bcdfi_rest="${bcdfi_rest#*
+}"
+					;;
+				*)
+					bcdfi_match="${bcdfi_rest}"
+					bcdfi_rest=""
+					;;
+			esac
+			if [ -n "${bcdfi_match}" ]; then
+				bcdfi_base="${bcdfi_match##*/}"
+				if [ -z "${BCDFI_FILES}" ]; then
+					BCDFI_FILES="${bcdfi_base}"
+				else
+					BCDFI_FILES="${BCDFI_FILES}
+${bcdfi_base}"
+				fi
+			fi
+		done
+	fi
+
+	return 0
+}
+
 # Get all .mdc files that would be deployed by a manifest
 #
 # Core function for conflict resolution - determines which individual files
@@ -2189,37 +2280,16 @@ needs_lazy_init() {
 #   1 if manifest file doesn't exist
 #
 get_files_from_manifest() {
-	gffm_manifest_file="${1}"
-	
-	if [ ! -f "${gffm_manifest_file}" ]; then
+	gffm_manifest_file="$1"
+
+	if ! build_commit_deploy_filename_index "${gffm_manifest_file}"; then
 		return 1
 	fi
-	
-	# Use the global repository directory
-	gffm_repo_dir="${REPO_DIR}"
-	
-	# Get all entries from the manifest
-	gffm_entries=$(read_manifest_entries "${gffm_manifest_file}" 2>/dev/null || true)
-	
-	if [ -n "${gffm_entries}" ]; then
-		echo "${gffm_entries}" | while IFS= read -r gffm_entry; do
-			if [ -n "${gffm_entry}" ]; then
-				# Get the source path for this entry
-				gffm_source_path="${gffm_repo_dir}/${gffm_entry}"
-				
-				if [ -f "${gffm_source_path}" ]; then
-					# Single file - extract just the filename
-					basename "${gffm_source_path}"
-				elif [ -d "${gffm_source_path}" ]; then
-					# Directory (ruleset) - list all .mdc files in it
-					find "${gffm_source_path}" -name "*.mdc" -type f -o -name "*.mdc" -type l | \
-					while IFS= read -r gffm_rule_file; do
-						basename "${gffm_rule_file}"
-					done
-				fi
-			fi
-		done
+
+	if [ -n "${BCDFI_FILES}" ]; then
+		printf '%s\n' "${BCDFI_FILES}"
 	fi
+	return 0
 }
 
 # Remove local manifest entries that would deploy the given filename
@@ -2247,53 +2317,44 @@ get_files_from_manifest() {
 #   0 always
 #
 remove_local_entries_deploying_file() {
-	rledf_filename="${1}"
-	
-	# Get all local entries
+	rledf_filename="$1"
+
 	rledf_local_entries=$(read_manifest_entries "${LOCAL_MANIFEST_FILE}" 2>/dev/null || true)
-	
-	if [ -n "${rledf_local_entries}" ]; then
-		# Use a temporary file to avoid subshell issues
-		rledf_temp_entries=$(mktemp)
-		echo "${rledf_local_entries}" > "${rledf_temp_entries}"
-		
-		while IFS= read -r rledf_entry; do
-			if [ -n "${rledf_entry}" ]; then
-				# Check if this entry would deploy the target filename
-				rledf_source_path="${REPO_DIR}/${rledf_entry}"
-				
-				if [ -f "${rledf_source_path}" ]; then
-					# Single file - check if it matches
-					if [ "$(basename "${rledf_source_path}")" = "${rledf_filename}" ]; then
-						remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${rledf_entry}"
-					fi
-				elif [ -d "${rledf_source_path}" ]; then
-					# Directory (ruleset) - check if it contains the file
-					if find "${rledf_source_path}" -name "${rledf_filename}" -type f -o -name "${rledf_filename}" -type l | \
-						   grep -q .; then
-						# For rulesets containing a conflicting file, we have a partial conflict.
-						# We should NOT remove the entire local ruleset because it may contain
-						# other rules that should remain local. Instead, let the sync process
-						# handle the file-level conflict (commit wins for individual files).
-						#
-						# The only case where we remove the entire local ruleset is if the
-						# commit manifest contains the exact same ruleset entry.
-						rledf_ruleset_path="${rledf_entry}"
-						if [ -f "${COMMIT_MANIFEST_FILE}" ] && read_manifest_entries "${COMMIT_MANIFEST_FILE}" | grep -q "^${rledf_ruleset_path}$"; then
-							# Exact same ruleset in both modes - remove from local (commit wins)
-							remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${rledf_entry}"
-						else
-							# Partial conflict - keep local ruleset, let sync handle file-level conflicts
-							continue
-						fi
-					fi
+	rledf_rest="${rledf_local_entries}"
+
+	while [ -n "${rledf_rest}" ]; do
+		case "${rledf_rest}" in
+			*'
+'*)
+				rledf_entry="${rledf_rest%%
+*}"
+				rledf_rest="${rledf_rest#*
+}"
+				;;
+			*)
+				rledf_entry="${rledf_rest}"
+				rledf_rest=""
+				;;
+		esac
+		[ -n "${rledf_entry}" ] || continue
+
+		rledf_source_path="${REPO_DIR}/${rledf_entry}"
+		if [ -f "${rledf_source_path}" ]; then
+			if [ "${rledf_source_path##*/}" = "${rledf_filename}" ]; then
+				remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${rledf_entry}"
+			fi
+		elif [ -d "${rledf_source_path}" ]; then
+			# Partial ruleset conflicts stay in LOCAL_MANIFEST_FILE; only an exact
+			# ruleset match also present in COMMIT_MANIFEST_FILE is pruned here.
+			if manifest_has_entry "${COMMIT_MANIFEST_FILE}" "${rledf_entry}"; then
+				rledf_match=$(find "${rledf_source_path}" \( -type f -o -type l \) -name "${rledf_filename}" 2>/dev/null || true)
+				if [ -n "${rledf_match}" ]; then
+					remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${rledf_entry}"
 				fi
 			fi
-		done < "${rledf_temp_entries}"
-		
-		# Clean up temporary file
-		rm -f "${rledf_temp_entries}"
-	fi
+		fi
+	done
+	return 0
 }
 
 
@@ -2303,9 +2364,6 @@ remove_local_entries_deploying_file() {
 # Implements "commit wins" policy by removing local entries that would deploy
 # the same files as commit mode. Works at file level, not just entry level,
 # so "rules/rule1.mdc" conflicts with "rulesets/set1" if set1 contains rule1.
-#
-# Uses temporary files to avoid subshell variable issues in the conflict
-# resolution loop.
 #
 # Globals:
 #   COMMIT_MANIFEST_FILE - Commit manifest filename
@@ -2329,24 +2387,75 @@ resolve_conflicts() {
 		return 0  # Can't have conflicts if manifests don't exist
 	fi
 	
-	# Get all .mdc files that would be deployed by commit manifest
-	rc_commit_files=$(get_files_from_manifest "${COMMIT_MANIFEST_FILE}" 2>/dev/null || true)
-	
-	if [ -n "${rc_commit_files}" ]; then
-		# Use a temporary file to avoid subshell issues
-		rc_temp_file=$(mktemp)
-		echo "${rc_commit_files}" > "${rc_temp_file}"
-		
-		# For each file that commit would deploy, remove any local entries that would deploy the same file
-		while IFS= read -r rc_filename; do
-			if [ -n "${rc_filename}" ]; then
-				remove_local_entries_deploying_file "${rc_filename}"
-			fi
-		done < "${rc_temp_file}"
-		
-		# Clean up temporary file
-		rm -f "${rc_temp_file}"
+	build_commit_deploy_filename_index "${COMMIT_MANIFEST_FILE}" 2>/dev/null || true
+	if [ -z "${BCDFI_FILES}" ]; then
+		return 0
 	fi
+
+	rc_nl="
+"
+	rc_wrapped_commit="${rc_nl}${BCDFI_FILES}${rc_nl}"
+	rc_local_entries=$(read_manifest_entries "${LOCAL_MANIFEST_FILE}" 2>/dev/null || true)
+	rc_rest="${rc_local_entries}"
+
+	while [ -n "${rc_rest}" ]; do
+		case "${rc_rest}" in
+			*'
+'*)
+				rc_entry="${rc_rest%%
+*}"
+				rc_rest="${rc_rest#*
+}"
+				;;
+			*)
+				rc_entry="${rc_rest}"
+				rc_rest=""
+				;;
+		esac
+		[ -n "${rc_entry}" ] || continue
+
+		rc_source_path="${REPO_DIR}/${rc_entry}"
+		if [ -f "${rc_source_path}" ]; then
+			rc_base="${rc_source_path##*/}"
+			case "${rc_wrapped_commit}" in
+				*"${rc_nl}${rc_base}${rc_nl}"*)
+					remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${rc_entry}"
+					;;
+			esac
+		elif [ -d "${rc_source_path}" ]; then
+			# Partial ruleset conflicts remain in LOCAL_MANIFEST_FILE (file-level
+			# suppression happens during local sync). Prune the local directory
+			# entry only when COMMIT_MANIFEST_FILE contains the exact same entry
+			# and at least one file/symlink basename collides.
+			if manifest_has_entry "${COMMIT_MANIFEST_FILE}" "${rc_entry}"; then
+				rc_dir_files=$(find "${rc_source_path}" \( -type f -o -type l \) 2>/dev/null || true)
+				rc_dir_rest="${rc_dir_files}"
+				while [ -n "${rc_dir_rest}" ]; do
+					case "${rc_dir_rest}" in
+						*'
+'*)
+							rc_df="${rc_dir_rest%%
+*}"
+							rc_dir_rest="${rc_dir_rest#*
+}"
+							;;
+						*)
+							rc_df="${rc_dir_rest}"
+							rc_dir_rest=""
+							;;
+					esac
+					[ -n "${rc_df}" ] || continue
+					rc_df_base="${rc_df##*/}"
+					case "${rc_wrapped_commit}" in
+						*"${rc_nl}${rc_df_base}${rc_nl}"*)
+							remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${rc_entry}"
+							break
+							;;
+					esac
+				done
+			fi
+		fi
+	done
 }
 
 # Validation Utilities
@@ -4838,6 +4947,8 @@ sync_global_mode() {
 #
 sync_all_modes() {
 	sync_success=true
+	_SAM_COMMIT_FILES=""
+	_SAM_COMMIT_FILES_READY="false"
 	
 	# Resolve conflicts first (commit mode wins)
 	resolve_conflicts
@@ -4854,12 +4965,23 @@ sync_all_modes() {
 	
 	# Sync local mode if initialized  
 	if [ "$(is_mode_active local)" = "true" ]; then
+		# Precompute commit deploy filenames once for local-mode conflict checks
+		# (built after commit sync so any standalone relocate in commit mode is reflected)
+		if [ "$(is_mode_active commit)" = "true" ] && [ -f "${COMMIT_MANIFEST_FILE}" ]; then
+			build_commit_deploy_filename_index "${COMMIT_MANIFEST_FILE}" 2>/dev/null || true
+			_SAM_COMMIT_FILES="${BCDFI_FILES}"
+			_SAM_COMMIT_FILES_READY="true"
+		fi
+
 		# Get manifest file and target directory using helper
 		local_manifest_and_target=$(get_manifest_and_target "local")
 		local_manifest_file="${local_manifest_and_target%%	*}"
 		local_target_dir="${local_manifest_and_target#*	}"
 		
 		sync_manifest_to_directory "${local_manifest_file}" "${local_target_dir}" "local" || sync_success=false
+
+		_SAM_COMMIT_FILES=""
+		_SAM_COMMIT_FILES_READY="false"
 	fi
 	
 	# Sync global mode if initialized
@@ -4873,7 +4995,7 @@ sync_all_modes() {
 	fi
 	
 	# Handle any cleanup needed
-	if [ "$sync_success" = "false" ]; then
+	if [ "${sync_success}" = "false" ]; then
 		handle_sync_cleanup
 	fi
 }
@@ -5091,17 +5213,27 @@ sync_manifest_to_directory() {
 #   1 otherwise
 #
 file_exists_in_commit_mode() {
-	fecm_filename="${1}"
+	fecm_filename="$1"
 	
 	if [ "$(is_mode_active commit)" = "false" ] || [ ! -f "${COMMIT_MANIFEST_FILE}" ]; then
 		return 1  # No commit mode, so no conflict
 	fi
 	
-	# Check if commit mode would deploy this filename
-	fecm_commit_files=$(get_files_from_manifest "${COMMIT_MANIFEST_FILE}" 2>/dev/null || true)
+	if [ "${_SAM_COMMIT_FILES_READY}" = "true" ]; then
+		fecm_commit_files="${_SAM_COMMIT_FILES}"
+	else
+		build_commit_deploy_filename_index "${COMMIT_MANIFEST_FILE}" 2>/dev/null || true
+		fecm_commit_files="${BCDFI_FILES}"
+	fi
+
 	if [ -n "${fecm_commit_files}" ]; then
-		echo "${fecm_commit_files}" | grep -q "^${fecm_filename}$"
-		return $?
+		fecm_nl="
+"
+		case "${fecm_nl}${fecm_commit_files}${fecm_nl}" in
+			*"${fecm_nl}${fecm_filename}${fecm_nl}"*)
+				return 0
+				;;
+		esac
 	fi
 	
 	return 1  # Not found in commit mode

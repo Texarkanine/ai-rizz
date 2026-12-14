@@ -28,3 +28,16 @@ Speed up `ai-rizz` CLI actions (`list`, dual-mode `sync`/`resolve_conflicts`, gi
 * Insights
     - Stockroom history (`d777baf4#58–62`) surfaced the deliberate behavior where `remove_manifest_entry_from_file` upgrades 1-tab legacy headers to 4-column headers with default `rules`/`rulesets` paths, which Unit 1 preserves explicitly
 
+## 2026-12-13 - PREFLIGHT - COMPLETE
+
+* Work completed
+    - Validated the Level 2 plan against `ai-rizz` source: TDD ordering passes for all 4 units; no strikes or swaps
+    - `.preflight-status` first line: `FAIL (fixable)`
+* Decisions made
+    - Fixable: Unit 3 index must keep current commit-wins file set (single-file entries of any extension, including `.md` commands, plus recursive `*.mdc` under directory entries); add a dual-mode command conflict test; rename away from "mdc"
+    - Fixable: move `test_git_sync_wrappers`, `test_conflict_file_index`, `test_list_fast_index` to `tests/integration/functions/` per suite taxonomy
+    - Advisories A1–A6 plus a differential golden-master harness idea recorded in `.preflight-status`
+* Insights
+    - `copy_entry_to_target` calls `file_exists_in_commit_mode` before `is_command` routing, so commit-wins silently covers commands and no existing suite tests it
+    - `read -r x < f || x=""` erases a final unterminated line; use `|| [ -n "${x}" ]`
+

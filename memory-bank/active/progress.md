@@ -112,6 +112,18 @@ Speed up `ai-rizz` CLI actions (`list`, dual-mode `sync`/`resolve_conflicts`, gi
 * Insights
     - The baseline script must be named `ai-rizz` to run as a CLI (it has a main guard), so differential harnesses must copy it to `<dir>/ai-rizz`, not to an arbitrary filename
 
+## 2026-12-13 - REFLECT - COMPLETE
+
+* Work completed
+    - Authored task reflection in `memory-bank/active/reflection/reflection-speedup-giesen-cli-actions.md`
+    - Reconciled persistent memory-bank files (`productContext.md`, `systemPatterns.md`, `techContext.md` — all skipped cleanly with standing-contract probe receipts)
+    - Updated `memory-bank/active/activeContext.md` and `memory-bank/active/progress.md`
+* Decisions made
+    - Leave persistent memory-bank files unchanged; durable subsystem invariants are captured in `.summem` and inline comments without bloating system-wide briefing docs
+* Insights
+    - A single invalidated per-invocation deploy-plan table would unify `cmd_list`, `resolve_conflicts`, `file_exists_in_commit_mode`, and `copy_entry_to_target` if further entity types are added in the future
+
+
 
 
 

@@ -115,7 +115,30 @@ No new technology - validation not required. All changes use standard POSIX `sh`
 - [x] Pre-Mortem complete
 - [x] Preflight
 - [x] Build
-- [ ] QA
+- [x] QA
+
+## QA Results (Re-Run)
+
+**Result:** PASS (advisories only).
+
+Independently verified on this run:
+
+- `make test-integration` passes 37/37. `make test-unit` passes 6/8. The 2 failures are the documented zsh suites (no `zsh` on this host).
+- `shellcheck --shell=sh -S warning` on `ai-rizz` reports only the same 4 warnings as `09ea3f3:ai-rizz`. There are no new warnings, and the 4 new test files are clean.
+- Q1 was reproduced as fixed through the real CLI in an isolated `/tmp` sandbox. `init` with a bad URL fails and leaves only the parent cache directory. A retry of `init` with a valid URL then succeeds, and `list` works.
+- Q2 is fixed. `get_files_from_manifest()`, `remove_local_entries_deploying_file()`, `is_installed()`, and `check_rulesets_for_item()` have no remaining definitions or callers.
+- Q3 is fixed. All 5 `Invalid manifest format` sites go through `read_manifest_header_line()` / `print_invalid_manifest_format_error()`. The `%b` formatting matches `error()`, so `read_manifest_metadata` output is unchanged.
+- Q5 is fixed. The `_readlink_f` test now uses a `cd -P ... && pwd` oracle.
+- Q6 is documented under Intentional Bug-Fix Deltas.
+- `resolve_conflicts()` and `file_exists_in_commit_mode()` were compared against the baseline source. The set of entries pruned is the same: local single files whose basename collides, and local directories only when the exact entry is also in commit mode and any file or symlink basename collides. The quoted `case` patterns make basename matching literal.
+- A side-by-side `/tmp` differential compared `09ea3f3:ai-rizz` and HEAD in dual mode. The catalog included symlinked, aliased, nested, and out-of-repo ruleset links, `commands/` and `skills/` magic subdirectories, a dotfile rule, a hidden ruleset, a `.md` command in both modes, `x.mdc` / `x-y.mdc` ordering, and a rule name containing a space. It ran `init`, `add`, `list`, `list --all`, `sync`, and `remove`. Stderr, manifests, and the deployed `.cursor/` tree are byte-identical. Stdout differs only as Intentional Bug-Fix Delta #2 predicts (`c d.mdc` is shown as one row, not as `c` and `d.mdc`).
+
+### Advisory
+
+- **R1 - Documentation:** Delta #2 also changes the `N available, not shown` footer count when a hidden catalog row has a space in its name (the baseline counted each word as one row). This follows directly from the documented delta, so no action is required. Optionally add one clause to Delta #2.
+- **R2 - Integrity:** The comment at `ai-rizz` `build_mode_installed_index` ("Match legacy check_rulesets_for_item: ...") names a function that no longer exists. It is a provenance comment. Optionally restate it as the constraint only (symlink basename must equal target basename).
+- **R3 - KISS:** Q4 was declined (the `case` newline-splitting loop is still repeated). This is acceptable because it is correct and does not fork.
+- **R4 - Test design:** Q7 (the restricted-`PATH` zero-fork guards) was accepted at Preflight. No action needed.
 
 ## QA Results (Prior Run — Addressed in Build Rework)
 

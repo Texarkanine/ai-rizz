@@ -101,6 +101,17 @@ Speed up `ai-rizz` CLI actions (`list`, dual-mode `sync`/`resolve_conflicts`, gi
 * Insights
     - Closing `< "${rmeff_local_manifest_file}"` before emitting the invalid-header error in `remove_manifest_entry_from_file` also eliminates ShellCheck `SC2094`
 
+## 2026-12-13 - QA - COMPLETE (PASS)
+
+* Work completed
+    - Re-ran semantic QA on the Build rework (`5d7fe17..HEAD`) and re-checked the conflict-resolution and `cmd_list` paths in the full `09ea3f3..HEAD` diff against the plan
+    - Independently re-ran `make test-integration` (37/37 pass), `make test-unit` (6/8; the 2 failures are the documented zsh suites), and `shellcheck` (no new warnings compared with baseline)
+    - Reproduced the Q1 fix through the real CLI in a `/tmp` sandbox. Ran a dual-mode `/tmp` differential against `09ea3f3:ai-rizz`: stderr, manifests, and deployed trees are byte-identical, and stdout differs only as Intentional Bug-Fix Delta #2 predicts
+* Decisions made
+    - PASS: Q1 and Q2 are resolved, and Q3, Q5, and Q6 are addressed. Advisories R1–R4 are recorded in `tasks.md` and none of them block
+* Insights
+    - The baseline script must be named `ai-rizz` to run as a CLI (it has a main guard), so differential harnesses must copy it to `<dir>/ai-rizz`, not to an arbitrary filename
+
 
 
 

@@ -19,3 +19,12 @@
 ## Files Affected
 - `tests/unit/test_manifest_parsing.test.sh`
 - `tests/integration/functions/test_list_fast_index.test.sh`
+
+## QA Results (2026-12-14) - PASS
+
+- **Completeness:** Items 9, 10, and 12 are fully implemented. `ai-rizz` and other production code are untouched, and no project docs needed updating.
+- **Independent mutation verification:** Three mutants were built in `/tmp`: a `grep "^${query}$"` lookup in `manifest_has_entry`, `exit 1` in `read_manifest_header_line`, and an `_QA_CL_CACHED` guard that reuses `cmd_list` indexes across calls. Each mutant fails the HEAD tests and passes the `998dc74` versions, so each fix closes a real gap.
+- **Suites:** `make test-integration` 37/37. `make test-unit` 6/8; the 2 failures are the zsh-dependent suites, and zsh is not on PATH. ShellCheck (`--shell=sh`) is clean on both modified suites.
+- **Advisory A1 (non-blocking):** The Item 9 comment says "literal '=' rejects it", which describes the implementation rather than the contract. It is harmless but will go stale if `manifest_has_entry` changes how it compares.
+- **Advisory A2 (non-blocking):** Running `cmd_list` in the test shell leaves its globals set for later shunit2 test functions in the same process. HEAD resets those globals, so nothing changes today. Under a caching regression, `test_cmd_list_preserves_spaces_and_dotfile_sort_order` also fails. That is extra failure noise, not a false pass.
+- **KISS/DRY:** The four `cmd_list --all > file; outN=$(cat file)` pairs repeat, but the `outN` values feed the failure messages. Acceptable as-is.

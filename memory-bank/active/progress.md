@@ -156,6 +156,17 @@ Speed up `ai-rizz` CLI actions (`list`, dual-mode `sync`/`resolve_conflicts`, gi
 * Insights
     - In POSIX shell tests of sourced stateful functions, `out=$(fn)` silently isolates side effects in a subshell; redirecting `fn > file` in the test shell is essential whenever cross-call state persistence is under test
 
+## 2026-12-14 - QA - COMPLETE (PASS)
+
+* Work completed
+    - Ran semantic QA on the Level 1 rework diff (`998dc74..HEAD`), which touches only `tests/unit/test_manifest_parsing.test.sh` and `tests/integration/functions/test_list_fast_index.test.sh`
+    - Built three `/tmp` mutants (a `grep` regex lookup, `exit 1`, and a cross-call cached `cmd_list` index). Each one fails the new tests and passes the `998dc74` tests
+    - Re-ran the suites: `make test-integration` 37/37, `make test-unit` 6/8 (zsh-dependent suites only), and ShellCheck is clean on the modified suites
+* Decisions made
+    - PASS. Advisories A1 (an implementation-naming comment in Item 9) and A2 (`cmd_list` globals carrying over between shunit2 tests in the same shell) are recorded in `tasks.md` and do not block
+* Insights
+    - `make test` stops at the failing zsh unit suites before integration runs on hosts without zsh, so run `make test-integration` separately there
+
 
 
 

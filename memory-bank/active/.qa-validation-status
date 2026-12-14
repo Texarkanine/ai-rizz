@@ -1,0 +1,5 @@
+PASS
+Level 1 rework QA (998dc74..HEAD): PR #56 Items 9, 10, 12 fixed in tests only; ai-rizz untouched.
+Independent mutation check: grep-regex manifest_has_entry, exit-1 read_manifest_header_line, and cross-call cached cmd_list index each go RED on the HEAD tests and escape the 998dc74 tests.
+make test-integration 37/37; make test-unit 6/8 (2 zsh-dependent suites, zsh not on PATH, pre-existing); shellcheck --shell=sh clean on both modified suites.
+Advisories (non-blocking): A1 Item 9 comment names the implementation's '=' comparison; A2 in-shell cmd_list leaks cmd_list globals into later shunit2 tests in the same process, so a caching regression also fails test_cmd_list_preserves_spaces_and_dotfile_sort_order (extra noise, no false pass).

@@ -592,7 +592,7 @@ _readlink_f() {
 	[ -d "${_rlf_target:-/}" ] && _rlf_target="${_rlf_target}/"
 	
 	# Save original directory
-	_rlf_orig_pwd=$(pwd)
+	_rlf_orig_pwd="${PWD}"
 	
 	# Change to current directory (cd -P resolves symlinks)
 	if ! cd -P . 2>/dev/null; then
@@ -600,8 +600,8 @@ _readlink_f() {
 		return 1
 	fi
 	
-	# Resolve symlinks iteratively
-	while [ "${_rlf_max_symlinks}" -ge 0 ] && _rlf_max_symlinks=$(expr ${_rlf_max_symlinks} - 1); do
+	# Resolve symlinks iteratively (POSIX arithmetic expansion preserves exact 39-hop budget)
+	while _rlf_max_symlinks=$((_rlf_max_symlinks - 1)); [ "${_rlf_max_symlinks}" -gt 0 ]; do
 		# Navigate to directory containing target
 		if [ ! "${_rlf_target}" = "${_rlf_target%/*}" ]; then
 			case "${_rlf_target}" in
@@ -3635,6 +3635,388 @@ cmd_deinit() {
 	return 0
 }
 
+# Build single-pass index of installed catalog paths for one active mode
+#
+# Reads a manifest file once in-process and scans symlinks across installed
+# ruleset directories under repo_dir via at most one guarded find invocation.
+# Records every direct manifest entry plus any symlink target inside repo_dir
+# whose symlink basename equals its resolved target basename.
+#
+# Globals:
+#   RULESETS_PATH - Rulesets directory prefix (e.g. "rulesets")
+#   BMII_ITEMS - Set to newline-separated installed relative paths
+#
+# Arguments:
+#   $1 - Path to manifest file (required)
+#   $2 - Repository directory used by cmd_list for catalog lookup (required)
+#
+# Outputs:
+#   None
+#
+# Returns:
+#   0 on success (including missing or empty manifest)
+#
+build_mode_installed_index() {
+	bmii_manifest_file="$1"
+	bmii_repo_dir="$2"
+	BMII_ITEMS=""
+
+	if [ ! -f "${bmii_manifest_file}" ]; then
+		return 0
+	fi
+
+	bmii_repo_root="${bmii_repo_dir%/}"
+	# Accumulate installed ruleset directories in function-local positional params
+	set --
+
+	{
+		bmii_header=""
+		IFS= read -r bmii_header || [ -n "${bmii_header}" ] || return 0
+		while IFS= read -r bmii_entry || [ -n "${bmii_entry}" ]; do
+			if [ -n "${bmii_entry}" ]; then
+				if [ -z "${BMII_ITEMS}" ]; then
+					BMII_ITEMS="${bmii_entry}"
+				else
+					BMII_ITEMS="${BMII_ITEMS}
+${bmii_entry}"
+				fi
+
+				case "${bmii_entry}" in
+					"${RULESETS_PATH}/"*)
+						bmii_ruleset_dir="${bmii_repo_root}/${bmii_entry}"
+						if [ -d "${bmii_ruleset_dir}" ]; then
+							set -- "$@" "${bmii_ruleset_dir}"
+						fi
+						;;
+				esac
+			fi
+		done
+	} < "${bmii_manifest_file}"
+
+	# Guard against zero ruleset directories (GNU find with no path operands scans '.')
+	if [ $# -gt 0 ]; then
+		bmii_symlinks=$(find "$@" -type l 2>/dev/null || true)
+		bmii_rest="${bmii_symlinks}"
+		while [ -n "${bmii_rest}" ]; do
+			case "${bmii_rest}" in
+				*'
+'*)
+					bmii_slink="${bmii_rest%%
+*}"
+					bmii_rest="${bmii_rest#*
+}"
+					;;
+				*)
+					bmii_slink="${bmii_rest}"
+					bmii_rest=""
+					;;
+			esac
+			[ -n "${bmii_slink}" ] || continue
+
+			bmii_target=$(_readlink_f "${bmii_slink}")
+			[ -n "${bmii_target}" ] || continue
+
+			case "${bmii_target}" in
+				"${bmii_repo_root}/"*)
+					bmii_rel="${bmii_target#"${bmii_repo_root}/"}"
+					# Match legacy check_rulesets_for_item: symlink basename must equal target basename
+					if [ "${bmii_slink##*/}" = "${bmii_rel##*/}" ]; then
+						BMII_ITEMS="${BMII_ITEMS}
+${bmii_rel}"
+					fi
+					;;
+			esac
+		done
+	fi
+
+	return 0
+}
+
+# List direct children of a directory sorted in LC_ALL=C byte order
+#
+# Uses shell glob expansion with zero subprocess forks when no dotfiles exist,
+# and merges dotfiles via sort when dotfiles are present so byte ordering
+# matches 'find -maxdepth 1 -mindepth 1 | sort' identically.
+#
+# Globals:
+#   CLDS_ITEMS - Set to newline-separated full paths of direct children
+#
+# Arguments:
+#   $1 - Directory path to inspect (required)
+#
+# Outputs:
+#   None
+#
+# Returns:
+#   0 always
+#
+cl_list_dir_sorted() {
+	clds_dir="$1"
+	CLDS_ITEMS=""
+
+	if [ ! -d "${clds_dir}" ]; then
+		return 0
+	fi
+
+	clds_has_dot="false"
+	for clds_df in "${clds_dir}"/.[!.]* "${clds_dir}"/..?*; do
+		if [ -e "${clds_df}" ] || [ -L "${clds_df}" ]; then
+			clds_has_dot="true"
+			break
+		fi
+	done
+
+	if [ "${clds_has_dot}" = "false" ]; then
+		for clds_entry in "${clds_dir}"/*; do
+			if [ -e "${clds_entry}" ] || [ -L "${clds_entry}" ]; then
+				if [ -z "${CLDS_ITEMS}" ]; then
+					CLDS_ITEMS="${clds_entry}"
+				else
+					CLDS_ITEMS="${CLDS_ITEMS}
+${clds_entry}"
+				fi
+			fi
+		done
+	else
+		set --
+		for clds_entry in "${clds_dir}"/.[!.]* "${clds_dir}"/..?* "${clds_dir}"/*; do
+			if [ -e "${clds_entry}" ] || [ -L "${clds_entry}" ]; then
+				set -- "$@" "${clds_entry}"
+			fi
+		done
+		if [ $# -gt 0 ]; then
+			CLDS_ITEMS=$(printf '%s\n' "$@" | sort)
+		fi
+	fi
+
+	return 0
+}
+
+# Print one level of a ruleset's magic commands/ subdirectory tree
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   $1 - Path to ruleset commands/ directory (required)
+#   $2 - Indentation stem prefix ("    " or "│   ") (required)
+#
+# Outputs:
+#   Stdout: Formatted tree lines for commands/ children
+#
+# Returns:
+#   0 always
+#
+cl_print_commands_subtree() {
+	cpcs_dir="$1"
+	cpcs_stem="$2"
+	cl_list_dir_sorted "${cpcs_dir}"
+	set --
+	cpcs_rest="${CLDS_ITEMS}"
+
+	while [ -n "${cpcs_rest}" ]; do
+		case "${cpcs_rest}" in
+			*'
+'*)
+				cpcs_cand="${cpcs_rest%%
+*}"
+				cpcs_rest="${cpcs_rest#*
+}"
+				;;
+			*)
+				cpcs_cand="${cpcs_rest}"
+				cpcs_rest=""
+				;;
+		esac
+		[ -n "${cpcs_cand}" ] || continue
+		if [ -L "${cpcs_cand}" ] || [ -f "${cpcs_cand}" ] || [ -d "${cpcs_cand}" ]; then
+			set -- "$@" "${cpcs_cand}"
+		fi
+	done
+
+	while [ $# -gt 0 ]; do
+		cpcs_item="$1"
+		shift
+		if [ $# -eq 0 ]; then
+			cpcs_tree_char="└──"
+		else
+			cpcs_tree_char="├──"
+		fi
+		printf "    %s%s %s\n" "${cpcs_stem}" "${cpcs_tree_char}" "${cpcs_item##*/}"
+	done
+
+	return 0
+}
+
+# Print one level of a ruleset's magic skills/ subdirectory tree
+#
+# Validates embedded skill symlinks resolve inside repo_dir and filters to
+# directories containing SKILL.md.
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   $1 - Path to ruleset skills/ directory (required)
+#   $2 - Indentation stem prefix ("    " or "│   ") (required)
+#   $3 - Active catalog repository directory for symlink sandboxing (required)
+#
+# Outputs:
+#   Stdout: Formatted tree lines for valid embedded skills
+#
+# Returns:
+#   0 always
+#
+cl_print_skills_subtree() {
+	cpss_dir="$1"
+	cpss_stem="$2"
+	cpss_repo_dir="$3"
+	cpss_repo_root="${cpss_repo_dir%/}"
+	cl_list_dir_sorted "${cpss_dir}"
+	set --
+	cpss_rest="${CLDS_ITEMS}"
+
+	while [ -n "${cpss_rest}" ]; do
+		case "${cpss_rest}" in
+			*'
+'*)
+				cpss_cand="${cpss_rest%%
+*}"
+				cpss_rest="${cpss_rest#*
+}"
+				;;
+			*)
+				cpss_cand="${cpss_rest}"
+				cpss_rest=""
+				;;
+		esac
+		[ -n "${cpss_cand}" ] || continue
+		if [ ! -L "${cpss_cand}" ] && [ ! -d "${cpss_cand}" ]; then
+			continue
+		fi
+		if [ -L "${cpss_cand}" ]; then
+			cpss_resolved=$(_readlink_f "${cpss_cand}")
+			if [ -z "${cpss_resolved}" ]; then
+				continue
+			fi
+			case "${cpss_resolved}" in
+				"${cpss_repo_root}/"*)
+					;;
+				*)
+					continue
+					;;
+			esac
+		fi
+		if [ -d "${cpss_cand}" ] && [ -f "${cpss_cand}/SKILL.md" ]; then
+			set -- "$@" "${cpss_cand}"
+		fi
+	done
+
+	while [ $# -gt 0 ]; do
+		cpss_item="$1"
+		shift
+		if [ $# -eq 0 ]; then
+			cpss_tree_char="└──"
+		else
+			cpss_tree_char="├──"
+		fi
+		printf "    %s%s %s\n" "${cpss_stem}" "${cpss_tree_char}" "${cpss_item##*/}"
+	done
+
+	return 0
+}
+
+# Print formatted tree of a ruleset directory's deployable contents
+#
+# Displays top-level *.mdc files/symlinks, magic commands/ and skills/
+# subdirectories (expanded one level), and non-magic subdirectories that
+# recursively contain at least one *.mdc file or symlink.
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   $1 - Path to ruleset directory (required)
+#   $2 - Active catalog repository directory for skill symlink checks (required)
+#
+# Outputs:
+#   Stdout: Formatted tree lines under the ruleset row
+#
+# Returns:
+#   0 always
+#
+cl_print_ruleset_tree() {
+	cprt_ruleset="$1"
+	cprt_repo_dir="$2"
+	cl_list_dir_sorted "${cprt_ruleset}"
+	set --
+	cprt_rest="${CLDS_ITEMS}"
+
+	while [ -n "${cprt_rest}" ]; do
+		case "${cprt_rest}" in
+			*'
+'*)
+				cprt_cand="${cprt_rest%%
+*}"
+				cprt_rest="${cprt_rest#*
+}"
+				;;
+			*)
+				cprt_cand="${cprt_rest}"
+				cprt_rest=""
+				;;
+		esac
+		[ -n "${cprt_cand}" ] || continue
+		cprt_name="${cprt_cand##*/}"
+		if [ -d "${cprt_cand}" ] && [ ! -L "${cprt_cand}" ]; then
+			case "${cprt_name}" in
+				commands|skills)
+					set -- "$@" "${cprt_cand}"
+					;;
+				*)
+					cprt_sub_mdc=$(find "${cprt_cand}" \( -type f -o -type l \) -name "*.mdc" 2>/dev/null || true)
+					if [ -n "${cprt_sub_mdc}" ]; then
+						set -- "$@" "${cprt_cand}"
+					fi
+					;;
+			esac
+		else
+			case "${cprt_name}" in
+				*.mdc)
+					if [ -L "${cprt_cand}" ] || [ -f "${cprt_cand}" ]; then
+						set -- "$@" "${cprt_cand}"
+					fi
+					;;
+			esac
+		fi
+	done
+
+	while [ $# -gt 0 ]; do
+		cprt_item="$1"
+		shift
+		cprt_basename="${cprt_item##*/}"
+		if [ $# -eq 0 ]; then
+			cprt_tree_char="└──"
+			cprt_nest_stem="    "
+		else
+			cprt_tree_char="├──"
+			cprt_nest_stem="│   "
+		fi
+
+		if [ "${cprt_basename}" = "commands" ] && [ -d "${cprt_item}" ]; then
+			printf "    %s %s\n" "${cprt_tree_char}" "${cprt_basename}"
+			cl_print_commands_subtree "${cprt_item}" "${cprt_nest_stem}"
+		elif [ "${cprt_basename}" = "skills" ] && [ -d "${cprt_item}" ]; then
+			printf "    %s %s\n" "${cprt_tree_char}" "${cprt_basename}"
+			cl_print_skills_subtree "${cprt_item}" "${cprt_nest_stem}" "${cprt_repo_dir}"
+		else
+			printf "    %s %s\n" "${cprt_tree_char}" "${cprt_basename}"
+		fi
+	done
+
+	return 0
+}
+
 # List installed rules and rulesets (multi-mode aware)
 #
 # Default: installed inventory only, with a footer counting hidden catalog
@@ -3694,27 +4076,6 @@ cmd_list() {
 	done
 	cl_hidden_count=0
 
-	# Empty inventory: show the full catalog so a fresh install is discoverable.
-	cl_any_installed="false"
-	if [ "$(is_mode_active local)" = "true" ]; then
-		if read_manifest_entries "${LOCAL_MANIFEST_FILE}" 2>/dev/null | grep -q .; then
-			cl_any_installed="true"
-		fi
-	fi
-	if [ "$(is_mode_active commit)" = "true" ]; then
-		if read_manifest_entries "${COMMIT_MANIFEST_FILE}" 2>/dev/null | grep -q .; then
-			cl_any_installed="true"
-		fi
-	fi
-	if [ "$(is_mode_active global)" = "true" ]; then
-		if read_manifest_entries "${GLOBAL_MANIFEST_FILE}" 2>/dev/null | grep -q .; then
-			cl_any_installed="true"
-		fi
-	fi
-	if [ "${cl_any_installed}" != "true" ] && [ "${cl_show_all}" != "true" ]; then
-		cl_show_all="true"
-	fi
-
 	# Determine which repo dir to use for listing available items
 	# When only global mode is active, use GLOBAL_REPO_DIR
 	# When local/commit modes are active, use REPO_DIR (they share the same source repo)
@@ -3732,108 +4093,77 @@ cmd_list() {
 		cl_source_repo=$(get_global_source_repo)
 	fi
 	
-	# Update source repository
+	# Update source repository (deliberate freshness guarantee: new upstream items appear immediately)
 	if [ "${cl_has_local_commit}" = "true" ]; then
 		git_sync "${cl_source_repo}"
 	else
 		sync_global_repo
 	fi
-	
-	# Helper function to check if an item is installed in any mode
-	is_installed() {
-		cl_is_installed_item="${1}"
-		cl_is_installed_status="uninstalled"
-		
-		# Helper to check if item is covered by rulesets in a manifest
-		check_rulesets_for_item() {
-			cl_check_manifest_file="${1}"
-			cl_check_item_basename=$(basename "${cl_is_installed_item}")
-			cl_check_item_path="${cl_repo_dir}/${cl_is_installed_item}"
-			cl_check_entries=""
-			
-			cl_check_entries=$(read_manifest_entries "${cl_check_manifest_file}" 2>/dev/null) || return 1
-			
-			# Use a for loop instead of while to avoid subshell issues
-			for cl_check_entry in ${cl_check_entries}; do
-				if [ -n "${cl_check_entry}" ] && echo "${cl_check_entry}" | grep -q "^${RULESETS_PATH}/"; then
-					# Check if this ruleset contains the item (search recursively)
-					cl_check_ruleset_dir="${cl_repo_dir}/${cl_check_entry}"
-					if [ ! -d "${cl_check_ruleset_dir}" ]; then
-						continue
-					fi
-					
-					# Search recursively for .mdc files matching the basename
-					# Use temporary file to avoid subshell exit code issues (per POSIX style guide)
-					cl_check_temp_file=$(mktemp)
-					find "${cl_check_ruleset_dir}" -name "${cl_check_item_basename}" \( -type f -o -type l \) > "${cl_check_temp_file}" 2>/dev/null
-					
-					# Check each match
-					while IFS= read -r cl_check_match; do
-						if [ -z "${cl_check_match}" ]; then
-							continue
-						fi
-						
-						# If it's a symlink, check if it points to the rule file
-						if [ -L "${cl_check_match}" ]; then
-							# Resolve symlink to absolute path and check if it points to the rule file
-							cl_check_target=$(_readlink_f "${cl_check_match}")
-							# Compare resolved absolute paths
-							if [ -n "${cl_check_target}" ] && [ "${cl_check_target}" = "${cl_check_item_path}" ]; then
-								rm -f "${cl_check_temp_file}"
-								return 0  # Found in ruleset (symlink points to rule)
-							fi
-						else
-							# Regular file in ruleset - this is a file rule, not a symlink to a rule
-							# File rules in rulesets are different from rules in the rules directory
-							# Only symlinks to rules should be considered as "installed" rules
-							# So we skip regular files (they're file rules, not the rule itself)
-							continue
-						fi
-					done < "${cl_check_temp_file}"
-					
-					rm -f "${cl_check_temp_file}"
-				fi
-			done
-			return 1  # Not found in any ruleset
-		}
-		
-		# Check global mode first (weakest glyph)
-		if [ "$(is_mode_active global)" = "true" ]; then
-			# Check if item is directly in manifest
-			if read_manifest_entries "${GLOBAL_MANIFEST_FILE}" 2>/dev/null | grep -q "^${cl_is_installed_item}$"; then
-				cl_is_installed_status="global"
-			elif check_rulesets_for_item "${GLOBAL_MANIFEST_FILE}"; then
-				cl_is_installed_status="global"
-			fi
+
+	# Build per-mode installed indexes once per cmd_list invocation (after git sync)
+	cl_nl="
+"
+	cl_any_installed="false"
+	cl_global_wrapped=""
+	cl_local_wrapped=""
+	cl_commit_wrapped=""
+
+	if [ "$(is_mode_active global)" = "true" ]; then
+		build_mode_installed_index "${GLOBAL_MANIFEST_FILE}" "${cl_repo_dir}"
+		if [ -n "${BMII_ITEMS}" ]; then
+			cl_any_installed="true"
+			cl_global_wrapped="${cl_nl}${BMII_ITEMS}${cl_nl}"
 		fi
-		
-		# Check local mode (weaker glyph - overrides global)
-		if [ "$(is_mode_active local)" = "true" ]; then
-			# Check if item is directly in manifest
-			if read_manifest_entries "${LOCAL_MANIFEST_FILE}" 2>/dev/null | grep -q "^${cl_is_installed_item}$"; then
-				cl_is_installed_status="local"
-			elif check_rulesets_for_item "${LOCAL_MANIFEST_FILE}"; then
-				cl_is_installed_status="local"
-			fi
+	fi
+	if [ "$(is_mode_active local)" = "true" ]; then
+		build_mode_installed_index "${LOCAL_MANIFEST_FILE}" "${cl_repo_dir}"
+		if [ -n "${BMII_ITEMS}" ]; then
+			cl_any_installed="true"
+			cl_local_wrapped="${cl_nl}${BMII_ITEMS}${cl_nl}"
 		fi
-		
-		# Check commit mode (strongest glyph - overrides local and global)
-		if [ "$(is_mode_active commit)" = "true" ]; then
-			# Check if item is directly in manifest
-			if read_manifest_entries "${COMMIT_MANIFEST_FILE}" 2>/dev/null | grep -q "^${cl_is_installed_item}$"; then
-				cl_is_installed_status="committed"
-			elif check_rulesets_for_item "${COMMIT_MANIFEST_FILE}"; then
-				cl_is_installed_status="committed"
-			fi
+	fi
+	if [ "$(is_mode_active commit)" = "true" ]; then
+		build_mode_installed_index "${COMMIT_MANIFEST_FILE}" "${cl_repo_dir}"
+		if [ -n "${BMII_ITEMS}" ]; then
+			cl_any_installed="true"
+			cl_commit_wrapped="${cl_nl}${BMII_ITEMS}${cl_nl}"
 		fi
-		
-		echo "${cl_is_installed_status}"
+	fi
+
+	# Empty inventory: show the full catalog so a fresh install is discoverable.
+	if [ "${cl_any_installed}" != "true" ] && [ "${cl_show_all}" != "true" ]; then
+		cl_show_all="true"
+	fi
+
+	# Resolve installation status in-process (commit > local > global > uninstalled)
+	cl_resolve_status() {
+		cl_rs_item="$1"
+		case "${cl_commit_wrapped}" in
+			*"${cl_nl}${cl_rs_item}${cl_nl}"*)
+				CL_STATUS="committed"
+				return 0
+				;;
+		esac
+		case "${cl_local_wrapped}" in
+			*"${cl_nl}${cl_rs_item}${cl_nl}"*)
+				CL_STATUS="local"
+				return 0
+				;;
+		esac
+		case "${cl_global_wrapped}" in
+			*"${cl_nl}${cl_rs_item}${cl_nl}"*)
+				CL_STATUS="global"
+				return 0
+				;;
+		esac
+		CL_STATUS="uninstalled"
+		return 0
 	}
 
 	# Return 0 if this item should be printed. Uninstalled items increment
 	# cl_hidden_count and return 1 unless --all is set.
 	cl_note_item() {
-		cl_ni_status="${1}"
+		cl_ni_status="$1"
 		case "${cl_ni_status}" in
 			committed|local|global)
 				return 0
@@ -3842,20 +4172,35 @@ cmd_list() {
 				if [ "${cl_show_all}" = "true" ]; then
 					return 0
 				fi
-				cl_hidden_count=$(expr "${cl_hidden_count}" + 1)
+				cl_hidden_count=$((cl_hidden_count + 1))
 				return 1
 				;;
 		esac
 	}
 	
 	# Display rules (*.mdc files) — section omitted when nothing to print
-	cl_rules=$(find "${cl_repo_dir}/${RULES_PATH}" -maxdepth 1 -name "*.mdc" -type f 2>/dev/null | sort)
+	cl_rules=$(find "${cl_repo_dir}/${RULES_PATH}" -maxdepth 1 -name "*.mdc" -type f 2>/dev/null | sort || true)
 	cl_rules_printed="false"
-	for cl_rule in ${cl_rules}; do
-		cl_rule_name=$(basename "${cl_rule}")
-		cl_rule_path="${RULES_PATH}/${cl_rule_name}"
-		cl_status=$(is_installed "${cl_rule_path}")
-		if ! cl_note_item "${cl_status}"; then
+	cl_rest="${cl_rules}"
+	while [ -n "${cl_rest}" ]; do
+		case "${cl_rest}" in
+			*'
+'*)
+				cl_rule="${cl_rest%%
+*}"
+				cl_rest="${cl_rest#*
+}"
+				;;
+			*)
+				cl_rule="${cl_rest}"
+				cl_rest=""
+				;;
+		esac
+		[ -n "${cl_rule}" ] || continue
+
+		cl_rule_name="${cl_rule##*/}"
+		cl_resolve_status "${RULES_PATH}/${cl_rule_name}"
+		if ! cl_note_item "${CL_STATUS}"; then
 			continue
 		fi
 		if [ "${cl_rules_printed}" != "true" ]; then
@@ -3863,7 +4208,7 @@ cmd_list() {
 			cl_rules_printed="true"
 		fi
 
-		case "${cl_status}" in
+		case "${CL_STATUS}" in
 			committed)
 				printf "  %s %s\n" "${COMMITTED_GLYPH}" "${cl_rule_name}"
 				;;
@@ -3883,13 +4228,28 @@ cmd_list() {
 	fi
 	
 	# Display commands (*.md files) with / prefix — section omitted when empty
-	cl_commands=$(find "${cl_repo_dir}/${RULES_PATH}" -maxdepth 1 -name "*.md" ! -name "*.mdc" -type f 2>/dev/null | sort)
+	cl_commands=$(find "${cl_repo_dir}/${RULES_PATH}" -maxdepth 1 -name "*.md" ! -name "*.mdc" -type f 2>/dev/null | sort || true)
 	cl_commands_printed="false"
-	for cl_command in ${cl_commands}; do
-		cl_command_name=$(basename "${cl_command}")
-		cl_command_path="${RULES_PATH}/${cl_command_name}"
-		cl_status=$(is_installed "${cl_command_path}")
-		if ! cl_note_item "${cl_status}"; then
+	cl_rest="${cl_commands}"
+	while [ -n "${cl_rest}" ]; do
+		case "${cl_rest}" in
+			*'
+'*)
+				cl_command="${cl_rest%%
+*}"
+				cl_rest="${cl_rest#*
+}"
+				;;
+			*)
+				cl_command="${cl_rest}"
+				cl_rest=""
+				;;
+		esac
+		[ -n "${cl_command}" ] || continue
+
+		cl_command_name="${cl_command##*/}"
+		cl_resolve_status "${RULES_PATH}/${cl_command_name}"
+		if ! cl_note_item "${CL_STATUS}"; then
 			continue
 		fi
 		if [ "${cl_commands_printed}" != "true" ]; then
@@ -3898,9 +4258,9 @@ cmd_list() {
 		fi
 
 		# Strip .md extension for display (matches Cursor invocation)
-		cl_command_display=$(echo "${cl_command_name}" | sed 's/\.md$//')
+		cl_command_display="${cl_command_name%.md}"
 
-		case "${cl_status}" in
+		case "${CL_STATUS}" in
 			committed)
 				printf "  %s /%s\n" "${COMMITTED_GLYPH}" "${cl_command_display}"
 				;;
@@ -3922,245 +4282,109 @@ cmd_list() {
 	# Display standalone skills — only skills in rules/<name>/ that can be
 	# individually installed via 'ai-rizz add rule <name>'
 	# Section omitted entirely when empty.
-
-	# Collect unique skill names from rules/<name>/ only
-	cl_skill_names=""
+	cl_skill_dirs=""
 	if [ -d "${cl_repo_dir}/${RULES_PATH}" ]; then
-		cl_ssd_temp=$(mktemp)
-		find "${cl_repo_dir}/${RULES_PATH}" -mindepth 1 -maxdepth 1 -type d > "${cl_ssd_temp}" 2>/dev/null
-		while IFS= read -r cl_ssd_dir; do
-			if [ -n "${cl_ssd_dir}" ] && [ -f "${cl_ssd_dir}/SKILL.md" ]; then
-				cl_skill_names="${cl_skill_names}$(basename "${cl_ssd_dir}")
-"
-			fi
-		done < "${cl_ssd_temp}"
-		rm -f "${cl_ssd_temp}"
+		cl_skill_dirs=$(find "${cl_repo_dir}/${RULES_PATH}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort || true)
 	fi
-
-	# Sort, deduplicate, and iterate using a temp file to preserve names with spaces
-	cl_skl_names_tmp=$(mktemp)
-	printf '%s' "${cl_skill_names}" | sort -u | grep -v '^$' > "${cl_skl_names_tmp}" 2>/dev/null || true
-
-	if [ -s "${cl_skl_names_tmp}" ]; then
-		cl_skills_printed="false"
-		while IFS= read -r cl_skill_name; do
-			if [ -z "${cl_skill_name}" ]; then
-				continue
-			fi
-			cl_skill_status=$(is_installed "${RULES_PATH}/${cl_skill_name}")
-			if ! cl_note_item "${cl_skill_status}"; then
-				continue
-			fi
-			if [ "${cl_skills_printed}" != "true" ]; then
-				echo "Available skills:"
-				cl_skills_printed="true"
-			fi
-			case "${cl_skill_status}" in
-				committed)
-					printf "  %s %s/\n" "${COMMITTED_GLYPH}" "${cl_skill_name}"
-					;;
-				local)
-					printf "  %s %s/\n" "${LOCAL_GLYPH}" "${cl_skill_name}"
-					;;
-				global)
-					printf "  %s %s/\n" "${GLOBAL_GLYPH}" "${cl_skill_name}"
-					;;
-				*)
-					printf "  %s %s/\n" "${UNINSTALLED_GLYPH}" "${cl_skill_name}"
-					;;
-			esac
-		done < "${cl_skl_names_tmp}"
-		if [ "${cl_skills_printed}" = "true" ]; then
-			echo ""
+	cl_skills_printed="false"
+	cl_rest="${cl_skill_dirs}"
+	while [ -n "${cl_rest}" ]; do
+		case "${cl_rest}" in
+			*'
+'*)
+				cl_ssd_dir="${cl_rest%%
+*}"
+				cl_rest="${cl_rest#*
+}"
+				;;
+			*)
+				cl_ssd_dir="${cl_rest}"
+				cl_rest=""
+				;;
+		esac
+		if [ -z "${cl_ssd_dir}" ] || [ ! -f "${cl_ssd_dir}/SKILL.md" ]; then
+			continue
 		fi
+
+		cl_skill_name="${cl_ssd_dir##*/}"
+		cl_resolve_status "${RULES_PATH}/${cl_skill_name}"
+		if ! cl_note_item "${CL_STATUS}"; then
+			continue
+		fi
+		if [ "${cl_skills_printed}" != "true" ]; then
+			echo "Available skills:"
+			cl_skills_printed="true"
+		fi
+		case "${CL_STATUS}" in
+			committed)
+				printf "  %s %s/\n" "${COMMITTED_GLYPH}" "${cl_skill_name}"
+				;;
+			local)
+				printf "  %s %s/\n" "${LOCAL_GLYPH}" "${cl_skill_name}"
+				;;
+			global)
+				printf "  %s %s/\n" "${GLOBAL_GLYPH}" "${cl_skill_name}"
+				;;
+			*)
+				printf "  %s %s/\n" "${UNINSTALLED_GLYPH}" "${cl_skill_name}"
+				;;
+		esac
+	done
+	if [ "${cl_skills_printed}" = "true" ]; then
+		echo ""
 	fi
-	rm -f "${cl_skl_names_tmp}"
 
 	# Display rulesets — section omitted when nothing to print
-	cl_rulesets=$(find "${cl_repo_dir}/${RULESETS_PATH}" -mindepth 1 -maxdepth 1 -type d | sort 2>/dev/null)
+	cl_rulesets=$(find "${cl_repo_dir}/${RULESETS_PATH}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort || true)
 	cl_rulesets_printed="false"
-	for cl_ruleset in ${cl_rulesets}; do
-			cl_ruleset_name=$(basename "${cl_ruleset}")
-			cl_ruleset_path="${RULESETS_PATH}/${cl_ruleset_name}"
-			cl_status=$(is_installed "${cl_ruleset_path}")
-			if ! cl_note_item "${cl_status}"; then
-				continue
-			fi
-			if [ "${cl_rulesets_printed}" != "true" ]; then
-				echo "Available rulesets:"
-				cl_rulesets_printed="true"
-			fi
-			
-			# Display ruleset with installation status
-			case "${cl_status}" in
-				committed)
-					printf "  %s %s\n" "${COMMITTED_GLYPH}" "${cl_ruleset_name}"
-					;;
-				local)
-					printf "  %s %s\n" "${LOCAL_GLYPH}" "${cl_ruleset_name}"
-					;;
-				global)
-					printf "  %s %s\n" "${GLOBAL_GLYPH}" "${cl_ruleset_name}"
-					;;
-				*)
-					printf "  %s %s\n" "${UNINSTALLED_GLYPH}" "${cl_ruleset_name}"
-					;;
-			esac
-			
-			# Display ruleset contents (supported entries only)
-			# List display rules:
-			# - Top-level .mdc files are shown
-			# - "commands" and "skills" magic subdirs are shown
-			# - Other top-level dirs are shown only if they contain deployable .mdc rules
-			if [ -d "${cl_ruleset}" ]; then
-				# Build top-level item list in a temp file to avoid subshell issues
-				cl_temp_items=$(mktemp)
-				cl_temp_dirs=$(mktemp)
+	cl_rest="${cl_rulesets}"
+	while [ -n "${cl_rest}" ]; do
+		case "${cl_rest}" in
+			*'
+'*)
+				cl_ruleset="${cl_rest%%
+*}"
+				cl_rest="${cl_rest#*
+}"
+				;;
+			*)
+				cl_ruleset="${cl_rest}"
+				cl_rest=""
+				;;
+		esac
+		[ -n "${cl_ruleset}" ] || continue
 
-				# Include top-level .mdc files/symlinks
-				find "${cl_ruleset}" -maxdepth 1 \
-					\( -name "*.mdc" -type f \) -o \( -name "*.mdc" -type l \) \
-					| sort > "${cl_temp_items}" 2>/dev/null || true
-
-				# Include supported top-level directories
-				find "${cl_ruleset}" -maxdepth 1 -mindepth 1 -type d \
-					| sort > "${cl_temp_dirs}" 2>/dev/null || true
-
-				while IFS= read -r cl_ruleset_dir; do
-					if [ -z "${cl_ruleset_dir}" ]; then
-						continue
-					fi
-
-					cl_ruleset_dir_name=$(basename "${cl_ruleset_dir}")
-					case "${cl_ruleset_dir_name}" in
-						commands|skills)
-							echo "${cl_ruleset_dir}" >> "${cl_temp_items}"
-							continue
-							;;
-					esac
-
-					cl_ruleset_dir_rules=$(mktemp)
-					find "${cl_ruleset_dir}" -name "*.mdc" \
-						\( -type f -o -type l \) > "${cl_ruleset_dir_rules}" 2>/dev/null || true
-
-					if [ -s "${cl_ruleset_dir_rules}" ]; then
-						echo "${cl_ruleset_dir}" >> "${cl_temp_items}"
-					fi
-
-					rm -f "${cl_ruleset_dir_rules}"
-				done < "${cl_temp_dirs}"
-
-				rm -f "${cl_temp_dirs}"
-				sort "${cl_temp_items}" -o "${cl_temp_items}" 2>/dev/null || true
-				cl_item_count=$(grep -c . "${cl_temp_items}" 2>/dev/null || echo "0")
-				cl_current=0
-				while IFS= read -r cl_item; do
-					if [ -z "${cl_item}" ]; then
-						continue
-					fi
-					cl_current=$(expr ${cl_current} + 1)
-					cl_basename=$(basename "${cl_item}")
-					
-					# Determine tree character based on position
-					if [ "${cl_current}" -eq "${cl_item_count}" ]; then
-						cl_tree_char="└──"
-						# Last sibling: nested children use a blank stem (no dangling │)
-						cl_nest_stem="    "
-					else
-						cl_tree_char="├──"
-						cl_nest_stem="│   "
-					fi
-					
-					# Check if this is the commands/ directory (special treatment)
-					if [ "${cl_basename}" = "commands" ] && [ -d "${cl_item}" ]; then
-						# Show commands/ directory
-						printf "    %s %s\n" "${cl_tree_char}" "${cl_basename}"
-						
-						# Show one level of commands/ contents (files and subdirs, but not subdir contents)
-						cl_cmd_items=$(find "${cl_item}" -maxdepth 1 \( -type f -o -type l -o -type d \) ! -path "${cl_item}" | sort)
-						cl_cmd_count=$(echo "${cl_cmd_items}" | grep -c . || echo "0")
-						cl_cmd_current=0
-						cl_temp_cmd_items=$(mktemp)
-						echo "${cl_cmd_items}" > "${cl_temp_cmd_items}"
-						while IFS= read -r cl_cmd_item; do
-							if [ -z "${cl_cmd_item}" ]; then
-								continue
-							fi
-							cl_cmd_current=$(expr ${cl_cmd_current} + 1)
-							cl_cmd_basename=$(basename "${cl_cmd_item}")
-							
-							# Determine tree character for command item
-							if [ "${cl_cmd_current}" -eq "${cl_cmd_count}" ]; then
-								cl_cmd_tree_char="└──"
-							else
-								cl_cmd_tree_char="├──"
-							fi
-							
-							# Show command item (file, symlink, or subdir - but not subdir contents)
-							printf "    %s%s %s\n" "${cl_nest_stem}" "${cl_cmd_tree_char}" "${cl_cmd_basename}"
-						done < "${cl_temp_cmd_items}"
-						rm -f "${cl_temp_cmd_items}"
-					elif [ "${cl_basename}" = "skills" ] && [ -d "${cl_item}" ]; then
-						# Show skills/ directory (magic subdir — expand one level like commands/)
-						printf "    %s %s\n" "${cl_tree_char}" "${cl_basename}"
-
-						# Show one level of skills/ contents — only actual skills (dirs containing SKILL.md)
-						cl_temp_skl_all=$(mktemp)
-						cl_temp_skl_items=$(mktemp)
-						find "${cl_item}" -maxdepth 1 -mindepth 1 \( -type d -o -type l \) | sort > "${cl_temp_skl_all}" 2>/dev/null || true
-						while IFS= read -r cl_skl_dir; do
-							if [ -z "${cl_skl_dir}" ]; then
-								continue
-							fi
-							# Security: if the embedded skill entry itself is a symlink,
-							# ensure it resolves inside the source repository before listing.
-							if [ -L "${cl_skl_dir}" ]; then
-								cl_skl_resolved=$(_readlink_f "${cl_skl_dir}")
-								if [ -z "${cl_skl_resolved}" ]; then
-									continue
-								fi
-								case "${cl_skl_resolved}" in
-									"${cl_repo_dir}"/*)
-										# Symlink stays within repo — safe to list
-										;;
-									*)
-										# Skip out-of-repo symlink for safety parity with deploy path
-										continue
-										;;
-								esac
-							fi
-							if [ -d "${cl_skl_dir}" ] && [ -f "${cl_skl_dir}/SKILL.md" ]; then
-								echo "${cl_skl_dir}" >> "${cl_temp_skl_items}"
-							fi
-						done < "${cl_temp_skl_all}"
-						rm -f "${cl_temp_skl_all}"
-						cl_skl_count=$(grep -c . "${cl_temp_skl_items}" 2>/dev/null || echo "0")
-						cl_skl_current=0
-						while IFS= read -r cl_skl_item; do
-							if [ -z "${cl_skl_item}" ]; then
-								continue
-							fi
-							cl_skl_current=$(expr ${cl_skl_current} + 1)
-							cl_skl_basename=$(basename "${cl_skl_item}")
-
-							# Determine tree character for skill item
-							if [ "${cl_skl_current}" -eq "${cl_skl_count}" ]; then
-								cl_skl_tree_char="└──"
-							else
-								cl_skl_tree_char="├──"
-							fi
-
-							printf "    %s%s %s\n" "${cl_nest_stem}" "${cl_skl_tree_char}" "${cl_skl_basename}"
-						done < "${cl_temp_skl_items}"
-						rm -f "${cl_temp_skl_items}"
-					else
-						# Regular item: .mdc file or subdirectory (show name only, no contents)
-						printf "    %s %s\n" "${cl_tree_char}" "${cl_basename}"
-					fi
-				done < "${cl_temp_items}"
-				rm -f "${cl_temp_items}"
-			fi
-		done
+		cl_ruleset_name="${cl_ruleset##*/}"
+		cl_resolve_status "${RULESETS_PATH}/${cl_ruleset_name}"
+		if ! cl_note_item "${CL_STATUS}"; then
+			continue
+		fi
+		if [ "${cl_rulesets_printed}" != "true" ]; then
+			echo "Available rulesets:"
+			cl_rulesets_printed="true"
+		fi
+		
+		# Display ruleset with installation status
+		case "${CL_STATUS}" in
+			committed)
+				printf "  %s %s\n" "${COMMITTED_GLYPH}" "${cl_ruleset_name}"
+				;;
+			local)
+				printf "  %s %s\n" "${LOCAL_GLYPH}" "${cl_ruleset_name}"
+				;;
+			global)
+				printf "  %s %s\n" "${GLOBAL_GLYPH}" "${cl_ruleset_name}"
+				;;
+			*)
+				printf "  %s %s\n" "${UNINSTALLED_GLYPH}" "${cl_ruleset_name}"
+				;;
+		esac
+		
+		# Display ruleset contents (supported entries only)
+		if [ -d "${cl_ruleset}" ]; then
+			cl_print_ruleset_tree "${cl_ruleset}" "${cl_repo_dir}"
+		fi
+	done
 	if [ "${cl_rulesets_printed}" = "true" ]; then
 		echo ""
 	fi

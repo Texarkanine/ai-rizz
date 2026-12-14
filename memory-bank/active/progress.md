@@ -63,4 +63,17 @@ Speed up `ai-rizz` CLI actions (`list`, dual-mode `sync`/`resolve_conflicts`, gi
 * Insights
     - `expr` exits 1 on a zero result, so `while ... && n=$(expr n - 1)` loops terminate one step earlier than the `$((...))` equivalent
 
+## 2026-12-13 - BUILD - COMPLETE
+
+* Work completed
+    - Executed all 4 implementation units in `memory-bank/active/tasks.md` strictly via TDD (stub tests → stub interface → red tests → green implementation), folding in Preflight Advisories B1–B9
+    - Added 25 new test cases across `tests/unit/test_manifest_parsing.test.sh`, `tests/integration/functions/test_git_sync_wrappers.test.sh`, `tests/integration/functions/test_conflict_file_index.test.sh`, and `tests/integration/functions/test_list_fast_index.test.sh` without modifying any existing tests
+    - Verified 37/37 integration suites pass, 6/6 non-zsh unit suites pass, `shellcheck --shell=sh` is clean on all new/modified code, and a `/tmp` side-by-side differential check against `09ea3f3:ai-rizz` is 100% byte-identical
+* Decisions made
+    - Used `cl_list_dir_sorted` (zero-fork glob when no dotfiles exist; `sort` merge when dotfiles are present) to preserve exact `LC_ALL=C` byte ordering alongside `+`/`-`/dotfile siblings
+    - Guarded all `find "$@"` calls with `[ $# -gt 0 ]` and added `_SAM_COMMIT_FILES_READY` so empty commit manifests stay cached during local sync
+* Insights
+    - Cutting per-item subprocess forks and tempfiles dropped `ai-rizz list` from `~1.90s–1.95s` to `~84–87ms` (**22.5x–22.6x faster**) in dual+global mode and `~630–843ms` to `~45–59ms` (**13.9x–14.3x faster**) in global-only mode, and sped up dual+global `sync`/`add`/`remove` by **~2.0x**
+
+
 

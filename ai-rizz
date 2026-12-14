@@ -93,11 +93,14 @@ UNINSTALLED_GLYPH="○"
 get_repo_dir() {
 	# Use git root directory name as project name, fallback to current directory
 	if grd_git_root=$(git rev-parse --show-toplevel 2>/dev/null); then
-		grd_project_name=$(basename "${grd_git_root}")
+		grd_project_name="${grd_git_root##*/}"
 	else
-		grd_project_name=$(basename "$(pwd)")
+		grd_project_name="${PWD##*/}"
 	fi
-	echo "${CONFIG_DIR}/repos/${grd_project_name}/repo"
+	if [ -z "${grd_project_name}" ]; then
+		grd_project_name="/"
+	fi
+	printf '%s/repos/%s/repo\n' "${CONFIG_DIR}" "${grd_project_name}"
 }
 
 # Get global mode repository directory (fixed cache path)
@@ -589,7 +592,7 @@ _readlink_f() {
 	[ -d "${_rlf_target:-/}" ] && _rlf_target="${_rlf_target}/"
 	
 	# Save original directory
-	_rlf_orig_pwd=$(pwd)
+	_rlf_orig_pwd="${PWD}"
 	
 	# Change to current directory (cd -P resolves symlinks)
 	if ! cd -P . 2>/dev/null; then
@@ -597,8 +600,8 @@ _readlink_f() {
 		return 1
 	fi
 	
-	# Resolve symlinks iteratively
-	while [ "${_rlf_max_symlinks}" -ge 0 ] && _rlf_max_symlinks=$(expr ${_rlf_max_symlinks} - 1); do
+	# Resolve symlinks iteratively (POSIX arithmetic expansion preserves exact 39-hop budget)
+	while _rlf_max_symlinks=$((_rlf_max_symlinks - 1)); [ "${_rlf_max_symlinks}" -gt 0 ]; do
 		# Navigate to directory containing target
 		if [ ! "${_rlf_target}" = "${_rlf_target%/*}" ]; then
 			case "${_rlf_target}" in
@@ -914,6 +917,162 @@ EOF
 # Progressive Manifest Utilities  
 # ==============================
 
+# Split a manifest metadata header line into global fields without subprocesses
+#
+# Uses literal-tab parameter expansion rather than IFS tab-splitting so empty
+# fields between consecutive tabs are preserved and trailing columns beyond
+# column 4 are ignored.
+#
+# Globals:
+#   DEFAULT_RULES_PATH - Read for legacy 2-column default ("rules")
+#   DEFAULT_RULESETS_PATH - Read for legacy 2-column default ("rulesets")
+#   SMH_SOURCE_REPO - Set to column 1 (source repository URL/path)
+#   SMH_TARGET_DIR - Set to column 2 (target directory path)
+#   SMH_RULES_PATH - Set to column 3 (or DEFAULT_RULES_PATH on 2-column header)
+#   SMH_RULESETS_PATH - Set to column 4 (or DEFAULT_RULESETS_PATH on 2-column header)
+#   SMH_IS_LEGACY_2COL - Set to "true" on 1-tab legacy header, "false" otherwise
+#
+# Arguments:
+#   $1 - Raw or trimmed manifest header line containing at least one tab
+#
+# Outputs:
+#   None
+#
+# Returns:
+#   0 always
+#
+split_manifest_header() {
+	smh_header="$1"
+	SMH_SOURCE_REPO="${smh_header%%	*}"
+	smh_rest="${smh_header#*	}"
+
+	case "${smh_rest}" in
+		*'	'*)
+			SMH_IS_LEGACY_2COL="false"
+			SMH_TARGET_DIR="${smh_rest%%	*}"
+			smh_rest="${smh_rest#*	}"
+			case "${smh_rest}" in
+				*'	'*)
+					SMH_RULES_PATH="${smh_rest%%	*}"
+					smh_rest="${smh_rest#*	}"
+					SMH_RULESETS_PATH="${smh_rest%%	*}"
+					;;
+				*)
+					SMH_RULES_PATH="${smh_rest}"
+					SMH_RULESETS_PATH=""
+					;;
+			esac
+			;;
+		*)
+			SMH_IS_LEGACY_2COL="true"
+			SMH_TARGET_DIR="${smh_rest}"
+			SMH_RULES_PATH="${DEFAULT_RULES_PATH}"
+			SMH_RULESETS_PATH="${DEFAULT_RULESETS_PATH}"
+			;;
+	esac
+	return 0
+}
+
+# Check whether a manifest file contains an exact literal entry line
+#
+# Skips line 1 (metadata header) and blank lines, comparing lines 2..N
+# literally (no regular-expression metacharacter interpretation) in-process.
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   $1 - Path to manifest file (required)
+#   $2 - Exact entry string to search for (required)
+#
+# Outputs:
+#   None
+#
+# Returns:
+#   0 if exact entry line exists in manifest entries
+#   1 if file is missing, empty, or entry is not present
+#
+manifest_has_entry() {
+	mhe_manifest_file="$1"
+	mhe_target_entry="$2"
+
+	if [ ! -f "${mhe_manifest_file}" ] || [ -z "${mhe_target_entry}" ]; then
+		return 1
+	fi
+
+	{
+		mhe_header=""
+		IFS= read -r mhe_header || [ -n "${mhe_header}" ] || return 1
+		while IFS= read -r mhe_line || [ -n "${mhe_line}" ]; do
+			if [ "${mhe_line}" = "${mhe_target_entry}" ]; then
+				return 0
+			fi
+		done
+	} < "${mhe_manifest_file}"
+
+	return 1
+}
+
+# Print the standard invalid manifest format error message to stderr
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   $1 - Path to manifest file (required)
+#
+# Outputs:
+#   Stderr: Standard invalid manifest format error line
+#
+# Returns:
+#   0 always
+#
+print_invalid_manifest_format_error() {
+	printf '%b' "Error: Invalid manifest format in ${1}: First line must be 'source_repo<tab>target_dir'\n" >&2
+}
+
+# Read and validate manifest header line into RMHL_HEADER without exiting
+#
+# Reads line 1 of the manifest file in-process (default IFS trims leading
+# and trailing whitespace, matching read_manifest_metadata) and validates
+# that it contains at least one tab character. Prints the standard format
+# error to stderr and returns 1 on invalid header instead of exiting, so
+# callers in the current shell can handle or escalate the failure cleanly.
+#
+# Globals:
+#   RMHL_HEADER - Set to the trimmed header line on success, "" on failure
+#
+# Arguments:
+#   $1 - Path to manifest file (required)
+#
+# Outputs:
+#   Stderr: Error message if file exists with an invalid first line
+#
+# Returns:
+#   0 on success
+#   1 if file does not exist or first line lacks a tab
+#
+read_manifest_header_line() {
+	rmhl_manifest_file="$1"
+	RMHL_HEADER=""
+
+	if [ ! -f "${rmhl_manifest_file}" ]; then
+		return 1
+	fi
+
+	read -r RMHL_HEADER < "${rmhl_manifest_file}" || [ -n "${RMHL_HEADER}" ] || true
+	case "${RMHL_HEADER}" in
+		*'	'*)
+			return 0
+			;;
+		*)
+			print_invalid_manifest_format_error "${rmhl_manifest_file}"
+			RMHL_HEADER=""
+			return 1
+			;;
+	esac
+}
+
 # Read manifest metadata line from specified file
 #
 # Globals:
@@ -931,21 +1090,17 @@ EOF
 #   1 if file doesn't exist or on error (via error() function)
 #
 read_manifest_metadata() {
-	rmm_manifest_file="${1}"
+	rmm_manifest_file="$1"
 	
 	if [ ! -f "${rmm_manifest_file}" ]; then
 		return 1
 	fi
 	
-	# Read first line
-	read -r rmm_first_line < "${rmm_manifest_file}"
-	
-	# Validate format
-	if ! echo "${rmm_first_line}" | grep -q "	"; then
-		error "Invalid manifest format in ${rmm_manifest_file}: First line must be 'source_repo<tab>target_dir'"
+	if ! read_manifest_header_line "${rmm_manifest_file}"; then
+		exit 1
 	fi
 	
-	echo "${rmm_first_line}"
+	printf '%s\n' "${RMHL_HEADER}"
 }
 
 # Read manifest entries from specified file
@@ -964,14 +1119,24 @@ read_manifest_metadata() {
 #   1 if file doesn't exist
 #
 read_manifest_entries() {
-	rme_manifest_file="${1}"
+	rme_manifest_file="$1"
 	
 	if [ ! -f "${rme_manifest_file}" ]; then
 		return 1
 	fi
 	
-	# Skip first line (metadata), return rest (handle empty manifests gracefully)
-	tail -n +2 "${rme_manifest_file}" | grep -v '^$' || true
+	# Skip first line (metadata), return non-empty entries in-process
+	{
+		rme_header=""
+		IFS= read -r rme_header || [ -n "${rme_header}" ] || return 0
+		while IFS= read -r rme_line || [ -n "${rme_line}" ]; do
+			if [ -n "${rme_line}" ]; then
+				printf '%s\n' "${rme_line}"
+			fi
+		done
+	} < "${rme_manifest_file}"
+
+	return 0
 }
 
 # Write manifest file with metadata header and entries from stdin
@@ -1027,18 +1192,16 @@ write_manifest_with_entries() {
 #   1 on error (via error() function)
 #
 add_manifest_entry_to_file() {
-	ametf_target_manifest_file="${1}"
-	ametf_entry="${2}"
+	ametf_target_manifest_file="$1"
+	ametf_entry="$2"
 	
 	# Check if entry already exists
-	if [ -f "${ametf_target_manifest_file}" ]; then
-		if read_manifest_entries "${ametf_target_manifest_file}" | grep -q "^${ametf_entry}$"; then
-			return 0  # Already exists
-		fi
+	if manifest_has_entry "${ametf_target_manifest_file}" "${ametf_entry}"; then
+		return 0  # Already exists
 	fi
 	
 	# Add the entry with error handling
-	if ! echo "${ametf_entry}" >> "${ametf_target_manifest_file}" 2>/dev/null; then
+	if ! printf '%s\n' "${ametf_entry}" >> "${ametf_target_manifest_file}" 2>/dev/null; then
 		show_permission_error "${ametf_target_manifest_file}" "write to"
 	fi
 }
@@ -1060,44 +1223,49 @@ add_manifest_entry_to_file() {
 #   1 on error (via error() function)
 #
 remove_manifest_entry_from_file() {
-	rmeff_local_manifest_file="${1}"
-	rmeff_entry="${2}"
+	rmeff_local_manifest_file="$1"
+	rmeff_entry="$2"
 	
 	if [ ! -f "${rmeff_local_manifest_file}" ]; then
 		return 0  # Nothing to remove
 	fi
 	
-	# Get metadata
-	if ! rmeff_metadata=$(read_manifest_metadata "${rmeff_local_manifest_file}"); then
-		error "Failed to read manifest metadata from ${rmeff_local_manifest_file}"
-	fi
+	rmeff_entries=""
+	rmeff_metadata=""
+	{
+		read -r rmeff_metadata || [ -n "${rmeff_metadata}" ] || true
+		case "${rmeff_metadata}" in
+			*'	'*)
+				while IFS= read -r rmeff_line || [ -n "${rmeff_line}" ]; do
+					if [ -n "${rmeff_line}" ] && [ "${rmeff_line}" != "${rmeff_entry}" ]; then
+						if [ -z "${rmeff_entries}" ]; then
+							rmeff_entries="${rmeff_line}"
+						else
+							rmeff_entries="${rmeff_entries}
+${rmeff_line}"
+						fi
+					fi
+				done
+				;;
+		esac
+	} < "${rmeff_local_manifest_file}"
+
+	case "${rmeff_metadata}" in
+		*'	'*) ;;
+		*)
+			print_invalid_manifest_format_error "${rmeff_local_manifest_file}"
+			error "Failed to read manifest metadata from ${rmeff_local_manifest_file}"
+			;;
+	esac
+
+	split_manifest_header "${rmeff_metadata}"
 	
-	# Get entries excluding the one to remove
-	rmeff_entries=$(read_manifest_entries "${rmeff_local_manifest_file}" | grep -v "^${rmeff_entry}$" || true)
-	
-	# Count tabs to determine format version
-	rmeff_tab_count=$(echo "${rmeff_metadata}" | tr -cd '\t' | wc -c)
-	
-	# Extract fields based on format
-	rmeff_source_repo=$(echo "${rmeff_metadata}" | cut -f1 -d"	")
-	rmeff_target_dir=$(echo "${rmeff_metadata}" | cut -f2 -d"	")
-	
-	if [ "${rmeff_tab_count}" -eq 1 ]; then
-		# Old format - upgrade to new format with defaults
-		rmeff_rules_path="${DEFAULT_RULES_PATH}"
-		rmeff_rulesets_path="${DEFAULT_RULESETS_PATH}"
-	else
-		# New format - extract values
-		rmeff_rules_path=$(echo "${rmeff_metadata}" | cut -f3 -d"	")
-		rmeff_rulesets_path=$(echo "${rmeff_metadata}" | cut -f4 -d"	")
-	fi
-	
-	# Write header with all fields (new format)
-	printf "%s\t%s\t%s\t%s\n" "${rmeff_source_repo}" "${rmeff_target_dir}" "${rmeff_rules_path}" "${rmeff_rulesets_path}" > "${rmeff_local_manifest_file}"
+	# Write header with all fields (upgrades 2-col legacy format to 4-col)
+	printf "%s\t%s\t%s\t%s\n" "${SMH_SOURCE_REPO}" "${SMH_TARGET_DIR}" "${SMH_RULES_PATH}" "${SMH_RULESETS_PATH}" > "${rmeff_local_manifest_file}"
 	
 	# Append entries if any exist
 	if [ -n "${rmeff_entries}" ]; then
-		echo "${rmeff_entries}" >> "${rmeff_local_manifest_file}"
+		printf '%s\n' "${rmeff_entries}" >> "${rmeff_local_manifest_file}"
 	fi
 }
 
@@ -1163,39 +1331,21 @@ get_any_manifest_metadata() {
 #   1 if file doesn't exist
 #
 parse_manifest_metadata() {
-	pmm_manifest_file="${1}"
+	pmm_manifest_file="$1"
 	
-	if [ ! -f "${pmm_manifest_file}" ]; then
+	if ! read_manifest_header_line "${pmm_manifest_file}"; then
 		return 1
 	fi
 	
-	# Read metadata line
-	pmm_metadata=$(read_manifest_metadata "${pmm_manifest_file}")
-	
-	# Count tabs to determine format version
-	pmm_tab_count=$(echo "${pmm_metadata}" | tr -cd '\t' | wc -c)
-	
-	# Extract fields based on format
-	pmm_source_repo=$(echo "${pmm_metadata}" | cut -f1 -d"	")
-	pmm_target_dir=$(echo "${pmm_metadata}" | cut -f2 -d"	")
-	
-	if [ "${pmm_tab_count}" -eq 1 ]; then
-		# Old format - use defaults
-		pmm_rules_path="${DEFAULT_RULES_PATH}"
-		pmm_rulesets_path="${DEFAULT_RULESETS_PATH}"
-	else
-		# New format - extract values
-		pmm_rules_path=$(echo "${pmm_metadata}" | cut -f3 -d"	")
-		pmm_rulesets_path=$(echo "${pmm_metadata}" | cut -f4 -d"	")
-	fi
+	split_manifest_header "${RMHL_HEADER}"
 	
 	# Set global paths (identical across modes)
-	RULES_PATH="${pmm_rules_path}"
-	RULESETS_PATH="${pmm_rulesets_path}"
+	RULES_PATH="${SMH_RULES_PATH}"
+	RULESETS_PATH="${SMH_RULESETS_PATH}"
 	
 	# Set unified variables
-	SOURCE_REPO="${pmm_source_repo}"
-	TARGET_DIR="${pmm_target_dir}"
+	SOURCE_REPO="${SMH_SOURCE_REPO}"
+	TARGET_DIR="${SMH_TARGET_DIR}"
 	
 	return 0
 }
@@ -1223,25 +1373,27 @@ parse_manifest_metadata() {
 #   1 on failure (network issues, invalid URL, permissions)
 #
 git_sync() {
-  gs_repo_url="${1}"
-  
-  # Ensure config directory exists
-  mkdir -p "$(dirname "${REPO_DIR}")"
-  
-  # Clone/update project repository
-  if [ ! -d "${REPO_DIR}" ]; then
-	if ! git clone "${gs_repo_url}" "${REPO_DIR}" >/dev/null; then
-	  warn "Failed to clone repository: ${gs_repo_url} (repository unavailable or invalid URL)"
-	  return 1
+	gs_repo_url="$1"
+
+	# Clone/update project repository
+	if [ ! -d "${REPO_DIR}" ]; then
+		gs_dir="${REPO_DIR%/}"
+		gs_parent="${gs_dir%/*}"
+		if [ -n "${gs_parent}" ] && [ "${gs_parent}" != "${gs_dir}" ]; then
+			mkdir -p "${gs_parent}"
+		fi
+		if ! git clone "${gs_repo_url}" "${REPO_DIR}" >/dev/null; then
+			warn "Failed to clone repository: ${gs_repo_url} (repository unavailable or invalid URL)"
+			return 1
+		fi
+	else
+		if ! git -C "${REPO_DIR}" pull >/dev/null; then
+			warn "Failed to update repository: ${gs_repo_url} (repository unavailable or network issue)"
+			return 1
+		fi
 	fi
-  else
-	if ! (cd "${REPO_DIR}" && git pull >/dev/null); then
-	  warn "Failed to update repository: ${gs_repo_url} (repository unavailable or network issue)"
-	  return 1
-	fi
-  fi
-  
-  return 0
+
+	return 0
 }
 
 # Sync global mode's source repository
@@ -1266,28 +1418,30 @@ git_sync() {
 sync_global_repo() {
 	# Get global source repo from manifest
 	sgr_source_repo=$(get_global_source_repo)
-	
+
 	if [ -z "${sgr_source_repo}" ]; then
 		warn "Global mode is not initialized. Run 'ai-rizz init <repo> --global' to set up global mode."
 		return 1
 	fi
-	
-	# Ensure global cache directory exists
-	mkdir -p "$(dirname "${GLOBAL_REPO_DIR}")"
-	
+
 	# Clone/update global repository
 	if [ ! -d "${GLOBAL_REPO_DIR}" ]; then
+		sgr_dir="${GLOBAL_REPO_DIR%/}"
+		sgr_parent="${sgr_dir%/*}"
+		if [ -n "${sgr_parent}" ] && [ "${sgr_parent}" != "${sgr_dir}" ]; then
+			mkdir -p "${sgr_parent}"
+		fi
 		if ! git clone "${sgr_source_repo}" "${GLOBAL_REPO_DIR}" >/dev/null; then
 			warn "Failed to clone global repository: ${sgr_source_repo}"
 			return 1
 		fi
 	else
-		if ! (cd "${GLOBAL_REPO_DIR}" && git pull >/dev/null); then
+		if ! git -C "${GLOBAL_REPO_DIR}" pull >/dev/null; then
 			warn "Failed to update global repository: ${sgr_source_repo}"
 			return 1
 		fi
 	fi
-	
+
 	return 0
 }
 
@@ -1310,13 +1464,16 @@ sync_global_repo() {
 #
 get_global_source_repo() {
 	if [ -f "${GLOBAL_MANIFEST_FILE}" ]; then
-		ggsr_metadata=$(read_manifest_metadata "${GLOBAL_MANIFEST_FILE}" 2>/dev/null || echo "")
-		if [ -n "${ggsr_metadata}" ]; then
-			echo "${ggsr_metadata}" | cut -f1 -d"	"
-			return 0
-		fi
+		ggsr_metadata=""
+		read -r ggsr_metadata < "${GLOBAL_MANIFEST_FILE}" 2>/dev/null || [ -n "${ggsr_metadata}" ] || true
+		case "${ggsr_metadata}" in
+			*'	'*)
+				printf '%s\n' "${ggsr_metadata%%	*}"
+				return 0
+				;;
+		esac
 	fi
-	echo ""
+	printf '\n'
 	return 0
 }
 
@@ -1751,11 +1908,11 @@ is_mode_active() {
 #   0 always
 #
 get_entity_installed_mode() {
-	geim_entity="${1}"
+	geim_entity="$1"
 	
 	# Check commit mode first (strongest)
 	if [ "$(is_mode_active commit)" = "true" ]; then
-		if read_manifest_entries "${COMMIT_MANIFEST_FILE}" 2>/dev/null | grep -q "^${geim_entity}$"; then
+		if manifest_has_entry "${COMMIT_MANIFEST_FILE}" "${geim_entity}"; then
 			echo "commit"
 			return 0
 		fi
@@ -1763,7 +1920,7 @@ get_entity_installed_mode() {
 	
 	# Check local mode
 	if [ "$(is_mode_active local)" = "true" ]; then
-		if read_manifest_entries "${LOCAL_MANIFEST_FILE}" 2>/dev/null | grep -q "^${geim_entity}$"; then
+		if manifest_has_entry "${LOCAL_MANIFEST_FILE}" "${geim_entity}"; then
 			echo "local"
 			return 0
 		fi
@@ -1771,7 +1928,7 @@ get_entity_installed_mode() {
 	
 	# Check global mode (weakest)
 	if [ "$(is_mode_active global)" = "true" ]; then
-		if read_manifest_entries "${GLOBAL_MANIFEST_FILE}" 2>/dev/null | grep -q "^${geim_entity}$"; then
+		if manifest_has_entry "${GLOBAL_MANIFEST_FILE}" "${geim_entity}"; then
 			echo "global"
 			return 0
 		fi
@@ -1859,19 +2016,21 @@ warn_mode_transition() {
 get_target_directory() {
 	# Try commit manifest first
 	if [ -f "${COMMIT_MANIFEST_FILE}" ]; then
-		if ! gtd_metadata=$(read_manifest_metadata "${COMMIT_MANIFEST_FILE}"); then
+		if ! read_manifest_header_line "${COMMIT_MANIFEST_FILE}"; then
 			error "Failed to read commit manifest metadata"
 		fi
-		echo "${gtd_metadata}" | cut -f2 -d"	"
+		split_manifest_header "${RMHL_HEADER}"
+		printf '%s\n' "${SMH_TARGET_DIR}"
 		return 0
 	fi
 	
 	# Try local manifest
 	if [ -f "${LOCAL_MANIFEST_FILE}" ]; then
-		if ! gtd_metadata=$(read_manifest_metadata "${LOCAL_MANIFEST_FILE}"); then
+		if ! read_manifest_header_line "${LOCAL_MANIFEST_FILE}"; then
 			error "Failed to read local manifest metadata"
 		fi
-		echo "${gtd_metadata}" | cut -f2 -d"	"
+		split_manifest_header "${RMHL_HEADER}"
+		printf '%s\n' "${SMH_TARGET_DIR}"
 		return 0
 	fi
 	
@@ -1956,31 +2115,21 @@ cache_manifest_metadata() {
 #   1 on error (via error() function)
 #
 lazy_init_mode() {
-	lim_target_mode="${1}"  # "local" or "commit"
+	lim_target_mode="$1"  # "local" or "commit"
 	
 	# Get metadata from any existing manifest
 	if ! lim_metadata=$(get_any_manifest_metadata); then
 		error "No manifest available to copy metadata from for lazy initialization"
 	fi
 	
-	# Count tabs to determine format version
-	lim_tab_count=$(echo "${lim_metadata}" | tr -cd '\t' | wc -c)
+	split_manifest_header "${lim_metadata}"
+	lim_source_repo="${SMH_SOURCE_REPO}"
+	lim_target_dir="${SMH_TARGET_DIR}"
+	lim_rules_path="${SMH_RULES_PATH}"
+	lim_rulesets_path="${SMH_RULESETS_PATH}"
 	
-	# Extract fields based on format
-	lim_source_repo=$(echo "${lim_metadata}" | cut -f1 -d"	")
-	lim_target_dir=$(echo "${lim_metadata}" | cut -f2 -d"	")
-	
-	if [ "${lim_tab_count}" -eq 1 ]; then
-		# Old format - use defaults
-		lim_rules_path="${DEFAULT_RULES_PATH}"
-		lim_rulesets_path="${DEFAULT_RULESETS_PATH}"
-		
-		# Debug info
+	if [ "${SMH_IS_LEGACY_2COL}" = "true" ]; then
 		warn "Using default paths for lazy init: rules=${lim_rules_path}, rulesets=${lim_rulesets_path}"
-	else
-		# New format - extract values
-		lim_rules_path=$(echo "${lim_metadata}" | cut -f3 -d"	")
-		lim_rulesets_path=$(echo "${lim_metadata}" | cut -f4 -d"	")
 	fi
 	
 	# Set unified paths (identical across modes)
@@ -2053,143 +2202,102 @@ needs_lazy_init() {
 # Conflict Resolution Utilities
 # =============================
 
-# Get all .mdc files that would be deployed by a manifest
-#
-# Core function for conflict resolution - determines which individual files
-# would be deployed by expanding rulesets into their component files.
-# Returns just filenames (not paths) for file-level conflict detection.
-#
-# Globals:
-#   REPO_DIR - Repository directory for resolving entries
-#
-# Arguments:
-#   $1 - Manifest file path
-#
-# Outputs:
-#   Stdout: One filename per line (just filename, not full path)
-#
-# Returns:
-#   0 on success
-#   1 if manifest file doesn't exist
-#
-get_files_from_manifest() {
-	gffm_manifest_file="${1}"
-	
-	if [ ! -f "${gffm_manifest_file}" ]; then
-		return 1
-	fi
-	
-	# Use the global repository directory
-	gffm_repo_dir="${REPO_DIR}"
-	
-	# Get all entries from the manifest
-	gffm_entries=$(read_manifest_entries "${gffm_manifest_file}" 2>/dev/null || true)
-	
-	if [ -n "${gffm_entries}" ]; then
-		echo "${gffm_entries}" | while IFS= read -r gffm_entry; do
-			if [ -n "${gffm_entry}" ]; then
-				# Get the source path for this entry
-				gffm_source_path="${gffm_repo_dir}/${gffm_entry}"
-				
-				if [ -f "${gffm_source_path}" ]; then
-					# Single file - extract just the filename
-					basename "${gffm_source_path}"
-				elif [ -d "${gffm_source_path}" ]; then
-					# Directory (ruleset) - list all .mdc files in it
-					find "${gffm_source_path}" -name "*.mdc" -type f -o -name "*.mdc" -type l | \
-					while IFS= read -r gffm_rule_file; do
-						basename "${gffm_rule_file}"
-					done
-				fi
-			fi
-		done
-	fi
-}
+# Transient commit-mode deploy filename set populated only during sync_all_modes
+_SAM_COMMIT_FILES=""
+_SAM_COMMIT_FILES_READY="false"
 
-# Remove local manifest entries that would deploy the given filename
+# Build newline-separated list of filenames deployed by a manifest
 #
-# Handles complex conflict resolution logic for partial ruleset conflicts.
-# For individual rules, removes the conflicting entry. For rulesets, only
-# removes if the exact same ruleset exists in commit mode - otherwise
-# preserves the local ruleset and lets sync handle file-level conflicts.
-#
-# This preserves user intent: if they have a local ruleset with extra rules,
-# don't remove the whole thing just because one file conflicts.
+# Collects basenames of all single-file entries (any extension, including .md
+# commands and .mdc rules) in-process plus basenames of all *.mdc regular files
+# and symlinks recursively under directory entries via at most one guarded find
+# invocation. Sets BCDFI_FILES in the current shell.
 #
 # Globals:
-#   LOCAL_MANIFEST_FILE - Local manifest to modify
-#   COMMIT_MANIFEST_FILE - Commit manifest to check for exact matches
-#   REPO_DIR - Repository directory for resolving paths
+#   REPO_DIR - Repository directory for resolving manifest entries
+#   BCDFI_FILES - Set to newline-separated basenames (empty when none)
 #
 # Arguments:
-#   $1 - Filename that would conflict
+#   $1 - Manifest file path (required)
 #
 # Outputs:
 #   None
 #
 # Returns:
-#   0 always
+#   0 on success
+#   1 if manifest file does not exist
 #
-remove_local_entries_deploying_file() {
-	rledf_filename="${1}"
-	
-	# Get all local entries
-	rledf_local_entries=$(read_manifest_entries "${LOCAL_MANIFEST_FILE}" 2>/dev/null || true)
-	
-	if [ -n "${rledf_local_entries}" ]; then
-		# Use a temporary file to avoid subshell issues
-		rledf_temp_entries=$(mktemp)
-		echo "${rledf_local_entries}" > "${rledf_temp_entries}"
-		
-		while IFS= read -r rledf_entry; do
-			if [ -n "${rledf_entry}" ]; then
-				# Check if this entry would deploy the target filename
-				rledf_source_path="${REPO_DIR}/${rledf_entry}"
-				
-				if [ -f "${rledf_source_path}" ]; then
-					# Single file - check if it matches
-					if [ "$(basename "${rledf_source_path}")" = "${rledf_filename}" ]; then
-						remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${rledf_entry}"
+build_commit_deploy_filename_index() {
+	bcdfi_manifest_file="$1"
+	BCDFI_FILES=""
+
+	if [ ! -f "${bcdfi_manifest_file}" ]; then
+		return 1
+	fi
+
+	bcdfi_repo_dir="${REPO_DIR}"
+	# Clear function-local positional parameters to accumulate directory entries
+	set --
+
+	{
+		bcdfi_header=""
+		IFS= read -r bcdfi_header || [ -n "${bcdfi_header}" ] || return 0
+		while IFS= read -r bcdfi_entry || [ -n "${bcdfi_entry}" ]; do
+			if [ -n "${bcdfi_entry}" ]; then
+				bcdfi_source_path="${bcdfi_repo_dir}/${bcdfi_entry}"
+				if [ -f "${bcdfi_source_path}" ]; then
+					bcdfi_base="${bcdfi_source_path##*/}"
+					if [ -z "${BCDFI_FILES}" ]; then
+						BCDFI_FILES="${bcdfi_base}"
+					else
+						BCDFI_FILES="${BCDFI_FILES}
+${bcdfi_base}"
 					fi
-				elif [ -d "${rledf_source_path}" ]; then
-					# Directory (ruleset) - check if it contains the file
-					if find "${rledf_source_path}" -name "${rledf_filename}" -type f -o -name "${rledf_filename}" -type l | \
-						   grep -q .; then
-						# For rulesets containing a conflicting file, we have a partial conflict.
-						# We should NOT remove the entire local ruleset because it may contain
-						# other rules that should remain local. Instead, let the sync process
-						# handle the file-level conflict (commit wins for individual files).
-						#
-						# The only case where we remove the entire local ruleset is if the
-						# commit manifest contains the exact same ruleset entry.
-						rledf_ruleset_path="${rledf_entry}"
-						if [ -f "${COMMIT_MANIFEST_FILE}" ] && read_manifest_entries "${COMMIT_MANIFEST_FILE}" | grep -q "^${rledf_ruleset_path}$"; then
-							# Exact same ruleset in both modes - remove from local (commit wins)
-							remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${rledf_entry}"
-						else
-							# Partial conflict - keep local ruleset, let sync handle file-level conflicts
-							continue
-						fi
-					fi
+				elif [ -d "${bcdfi_source_path}" ]; then
+					set -- "$@" "${bcdfi_source_path}"
 				fi
 			fi
-		done < "${rledf_temp_entries}"
-		
-		# Clean up temporary file
-		rm -f "${rledf_temp_entries}"
+		done
+	} < "${bcdfi_manifest_file}"
+
+	# Guard against zero directory paths (GNU find with no path operands scans '.')
+	if [ $# -gt 0 ]; then
+		bcdfi_dir_matches=$(find "$@" \( -type f -o -type l \) -name "*.mdc" 2>/dev/null || true)
+		bcdfi_rest="${bcdfi_dir_matches}"
+		while [ -n "${bcdfi_rest}" ]; do
+			case "${bcdfi_rest}" in
+				*'
+'*)
+					bcdfi_match="${bcdfi_rest%%
+*}"
+					bcdfi_rest="${bcdfi_rest#*
+}"
+					;;
+				*)
+					bcdfi_match="${bcdfi_rest}"
+					bcdfi_rest=""
+					;;
+			esac
+			if [ -n "${bcdfi_match}" ]; then
+				bcdfi_base="${bcdfi_match##*/}"
+				if [ -z "${BCDFI_FILES}" ]; then
+					BCDFI_FILES="${bcdfi_base}"
+				else
+					BCDFI_FILES="${BCDFI_FILES}
+${bcdfi_base}"
+				fi
+			fi
+		done
 	fi
+
+	return 0
 }
-
-
 
 # Detect and resolve conflicts between commit and local modes
 #
 # Implements "commit wins" policy by removing local entries that would deploy
 # the same files as commit mode. Works at file level, not just entry level,
 # so "rules/rule1.mdc" conflicts with "rulesets/set1" if set1 contains rule1.
-#
-# Uses temporary files to avoid subshell variable issues in the conflict
-# resolution loop.
 #
 # Globals:
 #   COMMIT_MANIFEST_FILE - Commit manifest filename
@@ -2213,24 +2321,75 @@ resolve_conflicts() {
 		return 0  # Can't have conflicts if manifests don't exist
 	fi
 	
-	# Get all .mdc files that would be deployed by commit manifest
-	rc_commit_files=$(get_files_from_manifest "${COMMIT_MANIFEST_FILE}" 2>/dev/null || true)
-	
-	if [ -n "${rc_commit_files}" ]; then
-		# Use a temporary file to avoid subshell issues
-		rc_temp_file=$(mktemp)
-		echo "${rc_commit_files}" > "${rc_temp_file}"
-		
-		# For each file that commit would deploy, remove any local entries that would deploy the same file
-		while IFS= read -r rc_filename; do
-			if [ -n "${rc_filename}" ]; then
-				remove_local_entries_deploying_file "${rc_filename}"
-			fi
-		done < "${rc_temp_file}"
-		
-		# Clean up temporary file
-		rm -f "${rc_temp_file}"
+	build_commit_deploy_filename_index "${COMMIT_MANIFEST_FILE}" 2>/dev/null || true
+	if [ -z "${BCDFI_FILES}" ]; then
+		return 0
 	fi
+
+	rc_nl="
+"
+	rc_wrapped_commit="${rc_nl}${BCDFI_FILES}${rc_nl}"
+	rc_local_entries=$(read_manifest_entries "${LOCAL_MANIFEST_FILE}" 2>/dev/null || true)
+	rc_rest="${rc_local_entries}"
+
+	while [ -n "${rc_rest}" ]; do
+		case "${rc_rest}" in
+			*'
+'*)
+				rc_entry="${rc_rest%%
+*}"
+				rc_rest="${rc_rest#*
+}"
+				;;
+			*)
+				rc_entry="${rc_rest}"
+				rc_rest=""
+				;;
+		esac
+		[ -n "${rc_entry}" ] || continue
+
+		rc_source_path="${REPO_DIR}/${rc_entry}"
+		if [ -f "${rc_source_path}" ]; then
+			rc_base="${rc_source_path##*/}"
+			case "${rc_wrapped_commit}" in
+				*"${rc_nl}${rc_base}${rc_nl}"*)
+					remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${rc_entry}"
+					;;
+			esac
+		elif [ -d "${rc_source_path}" ]; then
+			# Partial ruleset conflicts remain in LOCAL_MANIFEST_FILE (file-level
+			# suppression happens during local sync). Prune the local directory
+			# entry only when COMMIT_MANIFEST_FILE contains the exact same entry
+			# and at least one file/symlink basename collides.
+			if manifest_has_entry "${COMMIT_MANIFEST_FILE}" "${rc_entry}"; then
+				rc_dir_files=$(find "${rc_source_path}" \( -type f -o -type l \) 2>/dev/null || true)
+				rc_dir_rest="${rc_dir_files}"
+				while [ -n "${rc_dir_rest}" ]; do
+					case "${rc_dir_rest}" in
+						*'
+'*)
+							rc_df="${rc_dir_rest%%
+*}"
+							rc_dir_rest="${rc_dir_rest#*
+}"
+							;;
+						*)
+							rc_df="${rc_dir_rest}"
+							rc_dir_rest=""
+							;;
+					esac
+					[ -n "${rc_df}" ] || continue
+					rc_df_base="${rc_df##*/}"
+					case "${rc_wrapped_commit}" in
+						*"${rc_nl}${rc_df_base}${rc_nl}"*)
+							remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${rc_entry}"
+							break
+							;;
+					esac
+				done
+			fi
+		fi
+	done
 }
 
 # Validation Utilities
@@ -2252,7 +2411,7 @@ resolve_conflicts() {
 #   1 if invalid or missing
 #
 validate_manifest_format() {
-	vmf_manifest_file="${1}"
+	vmf_manifest_file="$1"
 	
 	if [ ! -f "${vmf_manifest_file}" ]; then
 		return 1
@@ -2264,12 +2423,16 @@ validate_manifest_format() {
 		return 1
 	fi
 	
-	# Check first line format
-	vmf_first_line=$(head -n1 "${vmf_manifest_file}")
-	if ! echo "${vmf_first_line}" | grep -q "	"; then
-		warn "Invalid manifest format in ${vmf_manifest_file}: First line must be 'source_repo<tab>target_dir'"
-		return 1
-	fi
+	# Check first line format (raw IFS= read preserves trailing spaces like head -n1)
+	vmf_first_line=""
+	IFS= read -r vmf_first_line < "${vmf_manifest_file}" || [ -n "${vmf_first_line}" ] || true
+	case "${vmf_first_line}" in
+		*'	'*) ;;
+		*)
+			warn "Invalid manifest format in ${vmf_manifest_file}: First line must be 'source_repo<tab>target_dir'"
+			return 1
+			;;
+	esac
 	
 	return 0
 }
@@ -2310,16 +2473,16 @@ validate_manifest_format() {
 #   None (function only outputs error message)
 #
 show_manifest_integrity_error() {
-	# Read the first line of each manifest to show the exact difference
+	# Read the first line of each manifest (raw IFS= read matches head -n1)
 	local_metadata=""
 	commit_metadata=""
 	
 	if [ -f "${LOCAL_MANIFEST_FILE}" ]; then
-		local_metadata=$(head -n1 "${LOCAL_MANIFEST_FILE}")
+		IFS= read -r local_metadata < "${LOCAL_MANIFEST_FILE}" || [ -n "${local_metadata}" ] || true
 	fi
 	
 	if [ -f "${COMMIT_MANIFEST_FILE}" ]; then
-		commit_metadata=$(head -n1 "${COMMIT_MANIFEST_FILE}")
+		IFS= read -r commit_metadata < "${COMMIT_MANIFEST_FILE}" || [ -n "${commit_metadata}" ] || true
 	fi
 	
 	cat >&2 << EOF
@@ -2364,9 +2527,11 @@ validate_manifest_integrity() {
 			return 0
 		fi
 		
-		# Read the first line (metadata) of each manifest
-		local_metadata=$(head -n1 "${LOCAL_MANIFEST_FILE}")
-		commit_metadata=$(head -n1 "${COMMIT_MANIFEST_FILE}")
+		# Read the raw first line (metadata) of each manifest (IFS= matches head -n1)
+		local_metadata=""
+		commit_metadata=""
+		IFS= read -r local_metadata < "${LOCAL_MANIFEST_FILE}" || [ -n "${local_metadata}" ] || true
+		IFS= read -r commit_metadata < "${COMMIT_MANIFEST_FILE}" || [ -n "${commit_metadata}" ] || true
 		
 		# Compare the entire metadata line
 		if [ "${local_metadata}" != "${commit_metadata}" ]; then
@@ -2717,9 +2882,9 @@ get_repo_dir_for_mode() {
 #   0 on success
 #
 migrate_from_opposite_mode() {
-	mfom_item_path="${1}"
-	mfom_target_mode="${2}"
-	mfom_lazy_init_occurred="${3}"
+	mfom_item_path="$1"
+	mfom_target_mode="$2"
+	mfom_lazy_init_occurred="$3"
 	
 	# Check if item exists in other modes (conflict resolution)
 	# Skip migration check if we just lazy-initialized the target mode (it's empty)
@@ -2727,36 +2892,36 @@ migrate_from_opposite_mode() {
 		case "${mfom_target_mode}" in
 			local)
 				if [ "$(is_mode_active commit)" = "true" ]; then
-					if read_manifest_entries "${COMMIT_MANIFEST_FILE}" | grep -q "^${mfom_item_path}$"; then
+					if manifest_has_entry "${COMMIT_MANIFEST_FILE}" "${mfom_item_path}"; then
 						remove_manifest_entry_from_file "${COMMIT_MANIFEST_FILE}" "${mfom_item_path}"
 					fi
 				fi
 				if [ "$(is_mode_active global)" = "true" ]; then
-					if read_manifest_entries "${GLOBAL_MANIFEST_FILE}" | grep -q "^${mfom_item_path}$"; then
+					if manifest_has_entry "${GLOBAL_MANIFEST_FILE}" "${mfom_item_path}"; then
 						remove_manifest_entry_from_file "${GLOBAL_MANIFEST_FILE}" "${mfom_item_path}"
 					fi
 				fi
 				;;
 			commit)
 				if [ "$(is_mode_active local)" = "true" ]; then
-					if read_manifest_entries "${LOCAL_MANIFEST_FILE}" | grep -q "^${mfom_item_path}$"; then
+					if manifest_has_entry "${LOCAL_MANIFEST_FILE}" "${mfom_item_path}"; then
 						remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${mfom_item_path}"
 					fi
 				fi
 				if [ "$(is_mode_active global)" = "true" ]; then
-					if read_manifest_entries "${GLOBAL_MANIFEST_FILE}" | grep -q "^${mfom_item_path}$"; then
+					if manifest_has_entry "${GLOBAL_MANIFEST_FILE}" "${mfom_item_path}"; then
 						remove_manifest_entry_from_file "${GLOBAL_MANIFEST_FILE}" "${mfom_item_path}"
 					fi
 				fi
 				;;
 			global)
 				if [ "$(is_mode_active local)" = "true" ]; then
-					if read_manifest_entries "${LOCAL_MANIFEST_FILE}" | grep -q "^${mfom_item_path}$"; then
+					if manifest_has_entry "${LOCAL_MANIFEST_FILE}" "${mfom_item_path}"; then
 						remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${mfom_item_path}"
 					fi
 				fi
 				if [ "$(is_mode_active commit)" = "true" ]; then
-					if read_manifest_entries "${COMMIT_MANIFEST_FILE}" | grep -q "^${mfom_item_path}$"; then
+					if manifest_has_entry "${COMMIT_MANIFEST_FILE}" "${mfom_item_path}"; then
 						remove_manifest_entry_from_file "${COMMIT_MANIFEST_FILE}" "${mfom_item_path}"
 					fi
 				fi
@@ -2768,24 +2933,24 @@ migrate_from_opposite_mode() {
 		case "${mfom_target_mode}" in
 			local)
 				if [ "$(is_mode_active commit)" = "true" ]; then
-					if read_manifest_entries "${COMMIT_MANIFEST_FILE}" | grep -q "^${mfom_item_path}$"; then
+					if manifest_has_entry "${COMMIT_MANIFEST_FILE}" "${mfom_item_path}"; then
 						remove_manifest_entry_from_file "${COMMIT_MANIFEST_FILE}" "${mfom_item_path}"
 					fi
 				fi
 				if [ "$(is_mode_active global)" = "true" ]; then
-					if read_manifest_entries "${GLOBAL_MANIFEST_FILE}" | grep -q "^${mfom_item_path}$"; then
+					if manifest_has_entry "${GLOBAL_MANIFEST_FILE}" "${mfom_item_path}"; then
 						remove_manifest_entry_from_file "${GLOBAL_MANIFEST_FILE}" "${mfom_item_path}"
 					fi
 				fi
 				;;
 			commit)
 				if [ "$(is_mode_active local)" = "true" ]; then
-					if read_manifest_entries "${LOCAL_MANIFEST_FILE}" | grep -q "^${mfom_item_path}$"; then
+					if manifest_has_entry "${LOCAL_MANIFEST_FILE}" "${mfom_item_path}"; then
 						remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${mfom_item_path}"
 					fi
 				fi
 				if [ "$(is_mode_active global)" = "true" ]; then
-					if read_manifest_entries "${GLOBAL_MANIFEST_FILE}" | grep -q "^${mfom_item_path}$"; then
+					if manifest_has_entry "${GLOBAL_MANIFEST_FILE}" "${mfom_item_path}"; then
 						remove_manifest_entry_from_file "${GLOBAL_MANIFEST_FILE}" "${mfom_item_path}"
 					fi
 				fi
@@ -2973,9 +3138,9 @@ cmd_init() {
 		ci_source_repo="${SOURCE_REPO}"
 	elif [ "$(is_mode_active global)" = "true" ]; then
 		# If only global mode exists, use its source repo
-		ci_global_metadata=$(read_manifest_metadata "${GLOBAL_MANIFEST_FILE}" 2>/dev/null || echo "")
-		if [ -n "${ci_global_metadata}" ]; then
-			ci_source_repo=$(echo "${ci_global_metadata}" | cut -f1 -d"	")
+		ci_global_source_inherited=$(get_global_source_repo)
+		if [ -n "${ci_global_source_inherited}" ]; then
+			ci_source_repo="${ci_global_source_inherited}"
 		fi
 	fi
 
@@ -3039,8 +3204,7 @@ EOF
 		global)
 			if [ "$(is_mode_active global)" = "true" ]; then
 				# Check if parameters match existing global configuration
-				ci_global_meta=$(read_manifest_metadata "${GLOBAL_MANIFEST_FILE}" 2>/dev/null || echo "")
-				ci_global_source=$(echo "${ci_global_meta}" | cut -f1 -d"	")
+				ci_global_source=$(get_global_source_repo)
 				if [ "${ci_global_source}" = "${ci_source_repo}" ]; then
 					printf "(already initialized; no changes needed)\n"
 					return 0  # Idempotent success
@@ -3405,6 +3569,388 @@ cmd_deinit() {
 	return 0
 }
 
+# Build single-pass index of installed catalog paths for one active mode
+#
+# Reads a manifest file once in-process and scans symlinks across installed
+# ruleset directories under repo_dir via at most one guarded find invocation.
+# Records every direct manifest entry plus any symlink target inside repo_dir
+# whose symlink basename equals its resolved target basename.
+#
+# Globals:
+#   RULESETS_PATH - Rulesets directory prefix (e.g. "rulesets")
+#   BMII_ITEMS - Set to newline-separated installed relative paths
+#
+# Arguments:
+#   $1 - Path to manifest file (required)
+#   $2 - Repository directory used by cmd_list for catalog lookup (required)
+#
+# Outputs:
+#   None
+#
+# Returns:
+#   0 on success (including missing or empty manifest)
+#
+build_mode_installed_index() {
+	bmii_manifest_file="$1"
+	bmii_repo_dir="$2"
+	BMII_ITEMS=""
+
+	if [ ! -f "${bmii_manifest_file}" ]; then
+		return 0
+	fi
+
+	bmii_repo_root="${bmii_repo_dir%/}"
+	# Accumulate installed ruleset directories in function-local positional params
+	set --
+
+	{
+		bmii_header=""
+		IFS= read -r bmii_header || [ -n "${bmii_header}" ] || return 0
+		while IFS= read -r bmii_entry || [ -n "${bmii_entry}" ]; do
+			if [ -n "${bmii_entry}" ]; then
+				if [ -z "${BMII_ITEMS}" ]; then
+					BMII_ITEMS="${bmii_entry}"
+				else
+					BMII_ITEMS="${BMII_ITEMS}
+${bmii_entry}"
+				fi
+
+				case "${bmii_entry}" in
+					"${RULESETS_PATH}/"*)
+						bmii_ruleset_dir="${bmii_repo_root}/${bmii_entry}"
+						if [ -d "${bmii_ruleset_dir}" ]; then
+							set -- "$@" "${bmii_ruleset_dir}"
+						fi
+						;;
+				esac
+			fi
+		done
+	} < "${bmii_manifest_file}"
+
+	# Guard against zero ruleset directories (GNU find with no path operands scans '.')
+	if [ $# -gt 0 ]; then
+		bmii_symlinks=$(find "$@" -type l 2>/dev/null || true)
+		bmii_rest="${bmii_symlinks}"
+		while [ -n "${bmii_rest}" ]; do
+			case "${bmii_rest}" in
+				*'
+'*)
+					bmii_slink="${bmii_rest%%
+*}"
+					bmii_rest="${bmii_rest#*
+}"
+					;;
+				*)
+					bmii_slink="${bmii_rest}"
+					bmii_rest=""
+					;;
+			esac
+			[ -n "${bmii_slink}" ] || continue
+
+			bmii_target=$(_readlink_f "${bmii_slink}")
+			[ -n "${bmii_target}" ] || continue
+
+			case "${bmii_target}" in
+				"${bmii_repo_root}/"*)
+					bmii_rel="${bmii_target#"${bmii_repo_root}/"}"
+					# Match legacy check_rulesets_for_item: symlink basename must equal target basename
+					if [ "${bmii_slink##*/}" = "${bmii_rel##*/}" ]; then
+						BMII_ITEMS="${BMII_ITEMS}
+${bmii_rel}"
+					fi
+					;;
+			esac
+		done
+	fi
+
+	return 0
+}
+
+# List direct children of a directory sorted in LC_ALL=C byte order
+#
+# Uses shell glob expansion with zero subprocess forks when no dotfiles exist,
+# and merges dotfiles via sort when dotfiles are present so byte ordering
+# matches 'find -maxdepth 1 -mindepth 1 | sort' identically.
+#
+# Globals:
+#   CLDS_ITEMS - Set to newline-separated full paths of direct children
+#
+# Arguments:
+#   $1 - Directory path to inspect (required)
+#
+# Outputs:
+#   None
+#
+# Returns:
+#   0 always
+#
+cl_list_dir_sorted() {
+	clds_dir="$1"
+	CLDS_ITEMS=""
+
+	if [ ! -d "${clds_dir}" ]; then
+		return 0
+	fi
+
+	clds_has_dot="false"
+	for clds_df in "${clds_dir}"/.[!.]* "${clds_dir}"/..?*; do
+		if [ -e "${clds_df}" ] || [ -L "${clds_df}" ]; then
+			clds_has_dot="true"
+			break
+		fi
+	done
+
+	if [ "${clds_has_dot}" = "false" ]; then
+		for clds_entry in "${clds_dir}"/*; do
+			if [ -e "${clds_entry}" ] || [ -L "${clds_entry}" ]; then
+				if [ -z "${CLDS_ITEMS}" ]; then
+					CLDS_ITEMS="${clds_entry}"
+				else
+					CLDS_ITEMS="${CLDS_ITEMS}
+${clds_entry}"
+				fi
+			fi
+		done
+	else
+		set --
+		for clds_entry in "${clds_dir}"/.[!.]* "${clds_dir}"/..?* "${clds_dir}"/*; do
+			if [ -e "${clds_entry}" ] || [ -L "${clds_entry}" ]; then
+				set -- "$@" "${clds_entry}"
+			fi
+		done
+		if [ $# -gt 0 ]; then
+			CLDS_ITEMS=$(printf '%s\n' "$@" | sort)
+		fi
+	fi
+
+	return 0
+}
+
+# Print one level of a ruleset's magic commands/ subdirectory tree
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   $1 - Path to ruleset commands/ directory (required)
+#   $2 - Indentation stem prefix ("    " or "│   ") (required)
+#
+# Outputs:
+#   Stdout: Formatted tree lines for commands/ children
+#
+# Returns:
+#   0 always
+#
+cl_print_commands_subtree() {
+	cpcs_dir="$1"
+	cpcs_stem="$2"
+	cl_list_dir_sorted "${cpcs_dir}"
+	set --
+	cpcs_rest="${CLDS_ITEMS}"
+
+	while [ -n "${cpcs_rest}" ]; do
+		case "${cpcs_rest}" in
+			*'
+'*)
+				cpcs_cand="${cpcs_rest%%
+*}"
+				cpcs_rest="${cpcs_rest#*
+}"
+				;;
+			*)
+				cpcs_cand="${cpcs_rest}"
+				cpcs_rest=""
+				;;
+		esac
+		[ -n "${cpcs_cand}" ] || continue
+		if [ -L "${cpcs_cand}" ] || [ -f "${cpcs_cand}" ] || [ -d "${cpcs_cand}" ]; then
+			set -- "$@" "${cpcs_cand}"
+		fi
+	done
+
+	while [ $# -gt 0 ]; do
+		cpcs_item="$1"
+		shift
+		if [ $# -eq 0 ]; then
+			cpcs_tree_char="└──"
+		else
+			cpcs_tree_char="├──"
+		fi
+		printf "    %s%s %s\n" "${cpcs_stem}" "${cpcs_tree_char}" "${cpcs_item##*/}"
+	done
+
+	return 0
+}
+
+# Print one level of a ruleset's magic skills/ subdirectory tree
+#
+# Validates embedded skill symlinks resolve inside repo_dir and filters to
+# directories containing SKILL.md.
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   $1 - Path to ruleset skills/ directory (required)
+#   $2 - Indentation stem prefix ("    " or "│   ") (required)
+#   $3 - Active catalog repository directory for symlink sandboxing (required)
+#
+# Outputs:
+#   Stdout: Formatted tree lines for valid embedded skills
+#
+# Returns:
+#   0 always
+#
+cl_print_skills_subtree() {
+	cpss_dir="$1"
+	cpss_stem="$2"
+	cpss_repo_dir="$3"
+	cpss_repo_root="${cpss_repo_dir%/}"
+	cl_list_dir_sorted "${cpss_dir}"
+	set --
+	cpss_rest="${CLDS_ITEMS}"
+
+	while [ -n "${cpss_rest}" ]; do
+		case "${cpss_rest}" in
+			*'
+'*)
+				cpss_cand="${cpss_rest%%
+*}"
+				cpss_rest="${cpss_rest#*
+}"
+				;;
+			*)
+				cpss_cand="${cpss_rest}"
+				cpss_rest=""
+				;;
+		esac
+		[ -n "${cpss_cand}" ] || continue
+		if [ ! -L "${cpss_cand}" ] && [ ! -d "${cpss_cand}" ]; then
+			continue
+		fi
+		if [ -L "${cpss_cand}" ]; then
+			cpss_resolved=$(_readlink_f "${cpss_cand}")
+			if [ -z "${cpss_resolved}" ]; then
+				continue
+			fi
+			case "${cpss_resolved}" in
+				"${cpss_repo_root}/"*)
+					;;
+				*)
+					continue
+					;;
+			esac
+		fi
+		if [ -d "${cpss_cand}" ] && [ -f "${cpss_cand}/SKILL.md" ]; then
+			set -- "$@" "${cpss_cand}"
+		fi
+	done
+
+	while [ $# -gt 0 ]; do
+		cpss_item="$1"
+		shift
+		if [ $# -eq 0 ]; then
+			cpss_tree_char="└──"
+		else
+			cpss_tree_char="├──"
+		fi
+		printf "    %s%s %s\n" "${cpss_stem}" "${cpss_tree_char}" "${cpss_item##*/}"
+	done
+
+	return 0
+}
+
+# Print formatted tree of a ruleset directory's deployable contents
+#
+# Displays top-level *.mdc files/symlinks, magic commands/ and skills/
+# subdirectories (expanded one level), and non-magic subdirectories that
+# recursively contain at least one *.mdc file or symlink.
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   $1 - Path to ruleset directory (required)
+#   $2 - Active catalog repository directory for skill symlink checks (required)
+#
+# Outputs:
+#   Stdout: Formatted tree lines under the ruleset row
+#
+# Returns:
+#   0 always
+#
+cl_print_ruleset_tree() {
+	cprt_ruleset="$1"
+	cprt_repo_dir="$2"
+	cl_list_dir_sorted "${cprt_ruleset}"
+	set --
+	cprt_rest="${CLDS_ITEMS}"
+
+	while [ -n "${cprt_rest}" ]; do
+		case "${cprt_rest}" in
+			*'
+'*)
+				cprt_cand="${cprt_rest%%
+*}"
+				cprt_rest="${cprt_rest#*
+}"
+				;;
+			*)
+				cprt_cand="${cprt_rest}"
+				cprt_rest=""
+				;;
+		esac
+		[ -n "${cprt_cand}" ] || continue
+		cprt_name="${cprt_cand##*/}"
+		if [ -d "${cprt_cand}" ] && [ ! -L "${cprt_cand}" ]; then
+			case "${cprt_name}" in
+				commands|skills)
+					set -- "$@" "${cprt_cand}"
+					;;
+				*)
+					cprt_sub_mdc=$(find "${cprt_cand}" \( -type f -o -type l \) -name "*.mdc" 2>/dev/null || true)
+					if [ -n "${cprt_sub_mdc}" ]; then
+						set -- "$@" "${cprt_cand}"
+					fi
+					;;
+			esac
+		else
+			case "${cprt_name}" in
+				*.mdc)
+					if [ -L "${cprt_cand}" ] || [ -f "${cprt_cand}" ]; then
+						set -- "$@" "${cprt_cand}"
+					fi
+					;;
+			esac
+		fi
+	done
+
+	while [ $# -gt 0 ]; do
+		cprt_item="$1"
+		shift
+		cprt_basename="${cprt_item##*/}"
+		if [ $# -eq 0 ]; then
+			cprt_tree_char="└──"
+			cprt_nest_stem="    "
+		else
+			cprt_tree_char="├──"
+			cprt_nest_stem="│   "
+		fi
+
+		if [ "${cprt_basename}" = "commands" ] && [ -d "${cprt_item}" ]; then
+			printf "    %s %s\n" "${cprt_tree_char}" "${cprt_basename}"
+			cl_print_commands_subtree "${cprt_item}" "${cprt_nest_stem}"
+		elif [ "${cprt_basename}" = "skills" ] && [ -d "${cprt_item}" ]; then
+			printf "    %s %s\n" "${cprt_tree_char}" "${cprt_basename}"
+			cl_print_skills_subtree "${cprt_item}" "${cprt_nest_stem}" "${cprt_repo_dir}"
+		else
+			printf "    %s %s\n" "${cprt_tree_char}" "${cprt_basename}"
+		fi
+	done
+
+	return 0
+}
+
 # List installed rules and rulesets (multi-mode aware)
 #
 # Default: installed inventory only, with a footer counting hidden catalog
@@ -3464,27 +4010,6 @@ cmd_list() {
 	done
 	cl_hidden_count=0
 
-	# Empty inventory: show the full catalog so a fresh install is discoverable.
-	cl_any_installed="false"
-	if [ "$(is_mode_active local)" = "true" ]; then
-		if read_manifest_entries "${LOCAL_MANIFEST_FILE}" 2>/dev/null | grep -q .; then
-			cl_any_installed="true"
-		fi
-	fi
-	if [ "$(is_mode_active commit)" = "true" ]; then
-		if read_manifest_entries "${COMMIT_MANIFEST_FILE}" 2>/dev/null | grep -q .; then
-			cl_any_installed="true"
-		fi
-	fi
-	if [ "$(is_mode_active global)" = "true" ]; then
-		if read_manifest_entries "${GLOBAL_MANIFEST_FILE}" 2>/dev/null | grep -q .; then
-			cl_any_installed="true"
-		fi
-	fi
-	if [ "${cl_any_installed}" != "true" ] && [ "${cl_show_all}" != "true" ]; then
-		cl_show_all="true"
-	fi
-
 	# Determine which repo dir to use for listing available items
 	# When only global mode is active, use GLOBAL_REPO_DIR
 	# When local/commit modes are active, use REPO_DIR (they share the same source repo)
@@ -3502,108 +4027,77 @@ cmd_list() {
 		cl_source_repo=$(get_global_source_repo)
 	fi
 	
-	# Update source repository
+	# Update source repository (deliberate freshness guarantee: new upstream items appear immediately)
 	if [ "${cl_has_local_commit}" = "true" ]; then
 		git_sync "${cl_source_repo}"
 	else
 		sync_global_repo
 	fi
-	
-	# Helper function to check if an item is installed in any mode
-	is_installed() {
-		cl_is_installed_item="${1}"
-		cl_is_installed_status="uninstalled"
-		
-		# Helper to check if item is covered by rulesets in a manifest
-		check_rulesets_for_item() {
-			cl_check_manifest_file="${1}"
-			cl_check_item_basename=$(basename "${cl_is_installed_item}")
-			cl_check_item_path="${cl_repo_dir}/${cl_is_installed_item}"
-			cl_check_entries=""
-			
-			cl_check_entries=$(read_manifest_entries "${cl_check_manifest_file}" 2>/dev/null) || return 1
-			
-			# Use a for loop instead of while to avoid subshell issues
-			for cl_check_entry in ${cl_check_entries}; do
-				if [ -n "${cl_check_entry}" ] && echo "${cl_check_entry}" | grep -q "^${RULESETS_PATH}/"; then
-					# Check if this ruleset contains the item (search recursively)
-					cl_check_ruleset_dir="${cl_repo_dir}/${cl_check_entry}"
-					if [ ! -d "${cl_check_ruleset_dir}" ]; then
-						continue
-					fi
-					
-					# Search recursively for .mdc files matching the basename
-					# Use temporary file to avoid subshell exit code issues (per POSIX style guide)
-					cl_check_temp_file=$(mktemp)
-					find "${cl_check_ruleset_dir}" -name "${cl_check_item_basename}" \( -type f -o -type l \) > "${cl_check_temp_file}" 2>/dev/null
-					
-					# Check each match
-					while IFS= read -r cl_check_match; do
-						if [ -z "${cl_check_match}" ]; then
-							continue
-						fi
-						
-						# If it's a symlink, check if it points to the rule file
-						if [ -L "${cl_check_match}" ]; then
-							# Resolve symlink to absolute path and check if it points to the rule file
-							cl_check_target=$(_readlink_f "${cl_check_match}")
-							# Compare resolved absolute paths
-							if [ -n "${cl_check_target}" ] && [ "${cl_check_target}" = "${cl_check_item_path}" ]; then
-								rm -f "${cl_check_temp_file}"
-								return 0  # Found in ruleset (symlink points to rule)
-							fi
-						else
-							# Regular file in ruleset - this is a file rule, not a symlink to a rule
-							# File rules in rulesets are different from rules in the rules directory
-							# Only symlinks to rules should be considered as "installed" rules
-							# So we skip regular files (they're file rules, not the rule itself)
-							continue
-						fi
-					done < "${cl_check_temp_file}"
-					
-					rm -f "${cl_check_temp_file}"
-				fi
-			done
-			return 1  # Not found in any ruleset
-		}
-		
-		# Check global mode first (weakest glyph)
-		if [ "$(is_mode_active global)" = "true" ]; then
-			# Check if item is directly in manifest
-			if read_manifest_entries "${GLOBAL_MANIFEST_FILE}" 2>/dev/null | grep -q "^${cl_is_installed_item}$"; then
-				cl_is_installed_status="global"
-			elif check_rulesets_for_item "${GLOBAL_MANIFEST_FILE}"; then
-				cl_is_installed_status="global"
-			fi
+
+	# Build per-mode installed indexes once per cmd_list invocation (after git sync)
+	cl_nl="
+"
+	cl_any_installed="false"
+	cl_global_wrapped=""
+	cl_local_wrapped=""
+	cl_commit_wrapped=""
+
+	if [ "$(is_mode_active global)" = "true" ]; then
+		build_mode_installed_index "${GLOBAL_MANIFEST_FILE}" "${cl_repo_dir}"
+		if [ -n "${BMII_ITEMS}" ]; then
+			cl_any_installed="true"
+			cl_global_wrapped="${cl_nl}${BMII_ITEMS}${cl_nl}"
 		fi
-		
-		# Check local mode (weaker glyph - overrides global)
-		if [ "$(is_mode_active local)" = "true" ]; then
-			# Check if item is directly in manifest
-			if read_manifest_entries "${LOCAL_MANIFEST_FILE}" 2>/dev/null | grep -q "^${cl_is_installed_item}$"; then
-				cl_is_installed_status="local"
-			elif check_rulesets_for_item "${LOCAL_MANIFEST_FILE}"; then
-				cl_is_installed_status="local"
-			fi
+	fi
+	if [ "$(is_mode_active local)" = "true" ]; then
+		build_mode_installed_index "${LOCAL_MANIFEST_FILE}" "${cl_repo_dir}"
+		if [ -n "${BMII_ITEMS}" ]; then
+			cl_any_installed="true"
+			cl_local_wrapped="${cl_nl}${BMII_ITEMS}${cl_nl}"
 		fi
-		
-		# Check commit mode (strongest glyph - overrides local and global)
-		if [ "$(is_mode_active commit)" = "true" ]; then
-			# Check if item is directly in manifest
-			if read_manifest_entries "${COMMIT_MANIFEST_FILE}" 2>/dev/null | grep -q "^${cl_is_installed_item}$"; then
-				cl_is_installed_status="committed"
-			elif check_rulesets_for_item "${COMMIT_MANIFEST_FILE}"; then
-				cl_is_installed_status="committed"
-			fi
+	fi
+	if [ "$(is_mode_active commit)" = "true" ]; then
+		build_mode_installed_index "${COMMIT_MANIFEST_FILE}" "${cl_repo_dir}"
+		if [ -n "${BMII_ITEMS}" ]; then
+			cl_any_installed="true"
+			cl_commit_wrapped="${cl_nl}${BMII_ITEMS}${cl_nl}"
 		fi
-		
-		echo "${cl_is_installed_status}"
+	fi
+
+	# Empty inventory: show the full catalog so a fresh install is discoverable.
+	if [ "${cl_any_installed}" != "true" ] && [ "${cl_show_all}" != "true" ]; then
+		cl_show_all="true"
+	fi
+
+	# Resolve installation status in-process (commit > local > global > uninstalled)
+	cl_resolve_status() {
+		cl_rs_item="$1"
+		case "${cl_commit_wrapped}" in
+			*"${cl_nl}${cl_rs_item}${cl_nl}"*)
+				CL_STATUS="committed"
+				return 0
+				;;
+		esac
+		case "${cl_local_wrapped}" in
+			*"${cl_nl}${cl_rs_item}${cl_nl}"*)
+				CL_STATUS="local"
+				return 0
+				;;
+		esac
+		case "${cl_global_wrapped}" in
+			*"${cl_nl}${cl_rs_item}${cl_nl}"*)
+				CL_STATUS="global"
+				return 0
+				;;
+		esac
+		CL_STATUS="uninstalled"
+		return 0
 	}
 
 	# Return 0 if this item should be printed. Uninstalled items increment
 	# cl_hidden_count and return 1 unless --all is set.
 	cl_note_item() {
-		cl_ni_status="${1}"
+		cl_ni_status="$1"
 		case "${cl_ni_status}" in
 			committed|local|global)
 				return 0
@@ -3612,20 +4106,35 @@ cmd_list() {
 				if [ "${cl_show_all}" = "true" ]; then
 					return 0
 				fi
-				cl_hidden_count=$(expr "${cl_hidden_count}" + 1)
+				cl_hidden_count=$((cl_hidden_count + 1))
 				return 1
 				;;
 		esac
 	}
 	
 	# Display rules (*.mdc files) — section omitted when nothing to print
-	cl_rules=$(find "${cl_repo_dir}/${RULES_PATH}" -maxdepth 1 -name "*.mdc" -type f 2>/dev/null | sort)
+	cl_rules=$(find "${cl_repo_dir}/${RULES_PATH}" -maxdepth 1 -name "*.mdc" -type f 2>/dev/null | sort || true)
 	cl_rules_printed="false"
-	for cl_rule in ${cl_rules}; do
-		cl_rule_name=$(basename "${cl_rule}")
-		cl_rule_path="${RULES_PATH}/${cl_rule_name}"
-		cl_status=$(is_installed "${cl_rule_path}")
-		if ! cl_note_item "${cl_status}"; then
+	cl_rest="${cl_rules}"
+	while [ -n "${cl_rest}" ]; do
+		case "${cl_rest}" in
+			*'
+'*)
+				cl_rule="${cl_rest%%
+*}"
+				cl_rest="${cl_rest#*
+}"
+				;;
+			*)
+				cl_rule="${cl_rest}"
+				cl_rest=""
+				;;
+		esac
+		[ -n "${cl_rule}" ] || continue
+
+		cl_rule_name="${cl_rule##*/}"
+		cl_resolve_status "${RULES_PATH}/${cl_rule_name}"
+		if ! cl_note_item "${CL_STATUS}"; then
 			continue
 		fi
 		if [ "${cl_rules_printed}" != "true" ]; then
@@ -3633,7 +4142,7 @@ cmd_list() {
 			cl_rules_printed="true"
 		fi
 
-		case "${cl_status}" in
+		case "${CL_STATUS}" in
 			committed)
 				printf "  %s %s\n" "${COMMITTED_GLYPH}" "${cl_rule_name}"
 				;;
@@ -3653,13 +4162,28 @@ cmd_list() {
 	fi
 	
 	# Display commands (*.md files) with / prefix — section omitted when empty
-	cl_commands=$(find "${cl_repo_dir}/${RULES_PATH}" -maxdepth 1 -name "*.md" ! -name "*.mdc" -type f 2>/dev/null | sort)
+	cl_commands=$(find "${cl_repo_dir}/${RULES_PATH}" -maxdepth 1 -name "*.md" ! -name "*.mdc" -type f 2>/dev/null | sort || true)
 	cl_commands_printed="false"
-	for cl_command in ${cl_commands}; do
-		cl_command_name=$(basename "${cl_command}")
-		cl_command_path="${RULES_PATH}/${cl_command_name}"
-		cl_status=$(is_installed "${cl_command_path}")
-		if ! cl_note_item "${cl_status}"; then
+	cl_rest="${cl_commands}"
+	while [ -n "${cl_rest}" ]; do
+		case "${cl_rest}" in
+			*'
+'*)
+				cl_command="${cl_rest%%
+*}"
+				cl_rest="${cl_rest#*
+}"
+				;;
+			*)
+				cl_command="${cl_rest}"
+				cl_rest=""
+				;;
+		esac
+		[ -n "${cl_command}" ] || continue
+
+		cl_command_name="${cl_command##*/}"
+		cl_resolve_status "${RULES_PATH}/${cl_command_name}"
+		if ! cl_note_item "${CL_STATUS}"; then
 			continue
 		fi
 		if [ "${cl_commands_printed}" != "true" ]; then
@@ -3668,9 +4192,9 @@ cmd_list() {
 		fi
 
 		# Strip .md extension for display (matches Cursor invocation)
-		cl_command_display=$(echo "${cl_command_name}" | sed 's/\.md$//')
+		cl_command_display="${cl_command_name%.md}"
 
-		case "${cl_status}" in
+		case "${CL_STATUS}" in
 			committed)
 				printf "  %s /%s\n" "${COMMITTED_GLYPH}" "${cl_command_display}"
 				;;
@@ -3692,245 +4216,109 @@ cmd_list() {
 	# Display standalone skills — only skills in rules/<name>/ that can be
 	# individually installed via 'ai-rizz add rule <name>'
 	# Section omitted entirely when empty.
-
-	# Collect unique skill names from rules/<name>/ only
-	cl_skill_names=""
+	cl_skill_dirs=""
 	if [ -d "${cl_repo_dir}/${RULES_PATH}" ]; then
-		cl_ssd_temp=$(mktemp)
-		find "${cl_repo_dir}/${RULES_PATH}" -mindepth 1 -maxdepth 1 -type d > "${cl_ssd_temp}" 2>/dev/null
-		while IFS= read -r cl_ssd_dir; do
-			if [ -n "${cl_ssd_dir}" ] && [ -f "${cl_ssd_dir}/SKILL.md" ]; then
-				cl_skill_names="${cl_skill_names}$(basename "${cl_ssd_dir}")
-"
-			fi
-		done < "${cl_ssd_temp}"
-		rm -f "${cl_ssd_temp}"
+		cl_skill_dirs=$(find "${cl_repo_dir}/${RULES_PATH}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort || true)
 	fi
-
-	# Sort, deduplicate, and iterate using a temp file to preserve names with spaces
-	cl_skl_names_tmp=$(mktemp)
-	printf '%s' "${cl_skill_names}" | sort -u | grep -v '^$' > "${cl_skl_names_tmp}" 2>/dev/null || true
-
-	if [ -s "${cl_skl_names_tmp}" ]; then
-		cl_skills_printed="false"
-		while IFS= read -r cl_skill_name; do
-			if [ -z "${cl_skill_name}" ]; then
-				continue
-			fi
-			cl_skill_status=$(is_installed "${RULES_PATH}/${cl_skill_name}")
-			if ! cl_note_item "${cl_skill_status}"; then
-				continue
-			fi
-			if [ "${cl_skills_printed}" != "true" ]; then
-				echo "Available skills:"
-				cl_skills_printed="true"
-			fi
-			case "${cl_skill_status}" in
-				committed)
-					printf "  %s %s/\n" "${COMMITTED_GLYPH}" "${cl_skill_name}"
-					;;
-				local)
-					printf "  %s %s/\n" "${LOCAL_GLYPH}" "${cl_skill_name}"
-					;;
-				global)
-					printf "  %s %s/\n" "${GLOBAL_GLYPH}" "${cl_skill_name}"
-					;;
-				*)
-					printf "  %s %s/\n" "${UNINSTALLED_GLYPH}" "${cl_skill_name}"
-					;;
-			esac
-		done < "${cl_skl_names_tmp}"
-		if [ "${cl_skills_printed}" = "true" ]; then
-			echo ""
+	cl_skills_printed="false"
+	cl_rest="${cl_skill_dirs}"
+	while [ -n "${cl_rest}" ]; do
+		case "${cl_rest}" in
+			*'
+'*)
+				cl_ssd_dir="${cl_rest%%
+*}"
+				cl_rest="${cl_rest#*
+}"
+				;;
+			*)
+				cl_ssd_dir="${cl_rest}"
+				cl_rest=""
+				;;
+		esac
+		if [ -z "${cl_ssd_dir}" ] || [ ! -f "${cl_ssd_dir}/SKILL.md" ]; then
+			continue
 		fi
+
+		cl_skill_name="${cl_ssd_dir##*/}"
+		cl_resolve_status "${RULES_PATH}/${cl_skill_name}"
+		if ! cl_note_item "${CL_STATUS}"; then
+			continue
+		fi
+		if [ "${cl_skills_printed}" != "true" ]; then
+			echo "Available skills:"
+			cl_skills_printed="true"
+		fi
+		case "${CL_STATUS}" in
+			committed)
+				printf "  %s %s/\n" "${COMMITTED_GLYPH}" "${cl_skill_name}"
+				;;
+			local)
+				printf "  %s %s/\n" "${LOCAL_GLYPH}" "${cl_skill_name}"
+				;;
+			global)
+				printf "  %s %s/\n" "${GLOBAL_GLYPH}" "${cl_skill_name}"
+				;;
+			*)
+				printf "  %s %s/\n" "${UNINSTALLED_GLYPH}" "${cl_skill_name}"
+				;;
+		esac
+	done
+	if [ "${cl_skills_printed}" = "true" ]; then
+		echo ""
 	fi
-	rm -f "${cl_skl_names_tmp}"
 
 	# Display rulesets — section omitted when nothing to print
-	cl_rulesets=$(find "${cl_repo_dir}/${RULESETS_PATH}" -mindepth 1 -maxdepth 1 -type d | sort 2>/dev/null)
+	cl_rulesets=$(find "${cl_repo_dir}/${RULESETS_PATH}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort || true)
 	cl_rulesets_printed="false"
-	for cl_ruleset in ${cl_rulesets}; do
-			cl_ruleset_name=$(basename "${cl_ruleset}")
-			cl_ruleset_path="${RULESETS_PATH}/${cl_ruleset_name}"
-			cl_status=$(is_installed "${cl_ruleset_path}")
-			if ! cl_note_item "${cl_status}"; then
-				continue
-			fi
-			if [ "${cl_rulesets_printed}" != "true" ]; then
-				echo "Available rulesets:"
-				cl_rulesets_printed="true"
-			fi
-			
-			# Display ruleset with installation status
-			case "${cl_status}" in
-				committed)
-					printf "  %s %s\n" "${COMMITTED_GLYPH}" "${cl_ruleset_name}"
-					;;
-				local)
-					printf "  %s %s\n" "${LOCAL_GLYPH}" "${cl_ruleset_name}"
-					;;
-				global)
-					printf "  %s %s\n" "${GLOBAL_GLYPH}" "${cl_ruleset_name}"
-					;;
-				*)
-					printf "  %s %s\n" "${UNINSTALLED_GLYPH}" "${cl_ruleset_name}"
-					;;
-			esac
-			
-			# Display ruleset contents (supported entries only)
-			# List display rules:
-			# - Top-level .mdc files are shown
-			# - "commands" and "skills" magic subdirs are shown
-			# - Other top-level dirs are shown only if they contain deployable .mdc rules
-			if [ -d "${cl_ruleset}" ]; then
-				# Build top-level item list in a temp file to avoid subshell issues
-				cl_temp_items=$(mktemp)
-				cl_temp_dirs=$(mktemp)
+	cl_rest="${cl_rulesets}"
+	while [ -n "${cl_rest}" ]; do
+		case "${cl_rest}" in
+			*'
+'*)
+				cl_ruleset="${cl_rest%%
+*}"
+				cl_rest="${cl_rest#*
+}"
+				;;
+			*)
+				cl_ruleset="${cl_rest}"
+				cl_rest=""
+				;;
+		esac
+		[ -n "${cl_ruleset}" ] || continue
 
-				# Include top-level .mdc files/symlinks
-				find "${cl_ruleset}" -maxdepth 1 \
-					\( -name "*.mdc" -type f \) -o \( -name "*.mdc" -type l \) \
-					| sort > "${cl_temp_items}" 2>/dev/null || true
-
-				# Include supported top-level directories
-				find "${cl_ruleset}" -maxdepth 1 -mindepth 1 -type d \
-					| sort > "${cl_temp_dirs}" 2>/dev/null || true
-
-				while IFS= read -r cl_ruleset_dir; do
-					if [ -z "${cl_ruleset_dir}" ]; then
-						continue
-					fi
-
-					cl_ruleset_dir_name=$(basename "${cl_ruleset_dir}")
-					case "${cl_ruleset_dir_name}" in
-						commands|skills)
-							echo "${cl_ruleset_dir}" >> "${cl_temp_items}"
-							continue
-							;;
-					esac
-
-					cl_ruleset_dir_rules=$(mktemp)
-					find "${cl_ruleset_dir}" -name "*.mdc" \
-						\( -type f -o -type l \) > "${cl_ruleset_dir_rules}" 2>/dev/null || true
-
-					if [ -s "${cl_ruleset_dir_rules}" ]; then
-						echo "${cl_ruleset_dir}" >> "${cl_temp_items}"
-					fi
-
-					rm -f "${cl_ruleset_dir_rules}"
-				done < "${cl_temp_dirs}"
-
-				rm -f "${cl_temp_dirs}"
-				sort "${cl_temp_items}" -o "${cl_temp_items}" 2>/dev/null || true
-				cl_item_count=$(grep -c . "${cl_temp_items}" 2>/dev/null || echo "0")
-				cl_current=0
-				while IFS= read -r cl_item; do
-					if [ -z "${cl_item}" ]; then
-						continue
-					fi
-					cl_current=$(expr ${cl_current} + 1)
-					cl_basename=$(basename "${cl_item}")
-					
-					# Determine tree character based on position
-					if [ "${cl_current}" -eq "${cl_item_count}" ]; then
-						cl_tree_char="└──"
-						# Last sibling: nested children use a blank stem (no dangling │)
-						cl_nest_stem="    "
-					else
-						cl_tree_char="├──"
-						cl_nest_stem="│   "
-					fi
-					
-					# Check if this is the commands/ directory (special treatment)
-					if [ "${cl_basename}" = "commands" ] && [ -d "${cl_item}" ]; then
-						# Show commands/ directory
-						printf "    %s %s\n" "${cl_tree_char}" "${cl_basename}"
-						
-						# Show one level of commands/ contents (files and subdirs, but not subdir contents)
-						cl_cmd_items=$(find "${cl_item}" -maxdepth 1 \( -type f -o -type l -o -type d \) ! -path "${cl_item}" | sort)
-						cl_cmd_count=$(echo "${cl_cmd_items}" | grep -c . || echo "0")
-						cl_cmd_current=0
-						cl_temp_cmd_items=$(mktemp)
-						echo "${cl_cmd_items}" > "${cl_temp_cmd_items}"
-						while IFS= read -r cl_cmd_item; do
-							if [ -z "${cl_cmd_item}" ]; then
-								continue
-							fi
-							cl_cmd_current=$(expr ${cl_cmd_current} + 1)
-							cl_cmd_basename=$(basename "${cl_cmd_item}")
-							
-							# Determine tree character for command item
-							if [ "${cl_cmd_current}" -eq "${cl_cmd_count}" ]; then
-								cl_cmd_tree_char="└──"
-							else
-								cl_cmd_tree_char="├──"
-							fi
-							
-							# Show command item (file, symlink, or subdir - but not subdir contents)
-							printf "    %s%s %s\n" "${cl_nest_stem}" "${cl_cmd_tree_char}" "${cl_cmd_basename}"
-						done < "${cl_temp_cmd_items}"
-						rm -f "${cl_temp_cmd_items}"
-					elif [ "${cl_basename}" = "skills" ] && [ -d "${cl_item}" ]; then
-						# Show skills/ directory (magic subdir — expand one level like commands/)
-						printf "    %s %s\n" "${cl_tree_char}" "${cl_basename}"
-
-						# Show one level of skills/ contents — only actual skills (dirs containing SKILL.md)
-						cl_temp_skl_all=$(mktemp)
-						cl_temp_skl_items=$(mktemp)
-						find "${cl_item}" -maxdepth 1 -mindepth 1 \( -type d -o -type l \) | sort > "${cl_temp_skl_all}" 2>/dev/null || true
-						while IFS= read -r cl_skl_dir; do
-							if [ -z "${cl_skl_dir}" ]; then
-								continue
-							fi
-							# Security: if the embedded skill entry itself is a symlink,
-							# ensure it resolves inside the source repository before listing.
-							if [ -L "${cl_skl_dir}" ]; then
-								cl_skl_resolved=$(_readlink_f "${cl_skl_dir}")
-								if [ -z "${cl_skl_resolved}" ]; then
-									continue
-								fi
-								case "${cl_skl_resolved}" in
-									"${cl_repo_dir}"/*)
-										# Symlink stays within repo — safe to list
-										;;
-									*)
-										# Skip out-of-repo symlink for safety parity with deploy path
-										continue
-										;;
-								esac
-							fi
-							if [ -d "${cl_skl_dir}" ] && [ -f "${cl_skl_dir}/SKILL.md" ]; then
-								echo "${cl_skl_dir}" >> "${cl_temp_skl_items}"
-							fi
-						done < "${cl_temp_skl_all}"
-						rm -f "${cl_temp_skl_all}"
-						cl_skl_count=$(grep -c . "${cl_temp_skl_items}" 2>/dev/null || echo "0")
-						cl_skl_current=0
-						while IFS= read -r cl_skl_item; do
-							if [ -z "${cl_skl_item}" ]; then
-								continue
-							fi
-							cl_skl_current=$(expr ${cl_skl_current} + 1)
-							cl_skl_basename=$(basename "${cl_skl_item}")
-
-							# Determine tree character for skill item
-							if [ "${cl_skl_current}" -eq "${cl_skl_count}" ]; then
-								cl_skl_tree_char="└──"
-							else
-								cl_skl_tree_char="├──"
-							fi
-
-							printf "    %s%s %s\n" "${cl_nest_stem}" "${cl_skl_tree_char}" "${cl_skl_basename}"
-						done < "${cl_temp_skl_items}"
-						rm -f "${cl_temp_skl_items}"
-					else
-						# Regular item: .mdc file or subdirectory (show name only, no contents)
-						printf "    %s %s\n" "${cl_tree_char}" "${cl_basename}"
-					fi
-				done < "${cl_temp_items}"
-				rm -f "${cl_temp_items}"
-			fi
-		done
+		cl_ruleset_name="${cl_ruleset##*/}"
+		cl_resolve_status "${RULESETS_PATH}/${cl_ruleset_name}"
+		if ! cl_note_item "${CL_STATUS}"; then
+			continue
+		fi
+		if [ "${cl_rulesets_printed}" != "true" ]; then
+			echo "Available rulesets:"
+			cl_rulesets_printed="true"
+		fi
+		
+		# Display ruleset with installation status
+		case "${CL_STATUS}" in
+			committed)
+				printf "  %s %s\n" "${COMMITTED_GLYPH}" "${cl_ruleset_name}"
+				;;
+			local)
+				printf "  %s %s\n" "${LOCAL_GLYPH}" "${cl_ruleset_name}"
+				;;
+			global)
+				printf "  %s %s\n" "${GLOBAL_GLYPH}" "${cl_ruleset_name}"
+				;;
+			*)
+				printf "  %s %s\n" "${UNINSTALLED_GLYPH}" "${cl_ruleset_name}"
+				;;
+		esac
+		
+		# Display ruleset contents (supported entries only)
+		if [ -d "${cl_ruleset}" ]; then
+			cl_print_ruleset_tree "${cl_ruleset}" "${cl_repo_dir}"
+		fi
+	done
 	if [ "${cl_rulesets_printed}" = "true" ]; then
 		echo ""
 	fi
@@ -4078,8 +4466,8 @@ cmd_add_rule() {
 
 	# Select manifest and target based on mode using helper function
 	car_manifest_and_target=$(get_manifest_and_target "${car_mode}")
-	car_manifest_file=$(echo "${car_manifest_and_target}" | cut -f1 -d"	") # Using literal tab as delimiter
-	car_target_dir=$(echo "${car_manifest_and_target}" | cut -f2 -d"	") # Using literal tab as delimiter
+	car_manifest_file="${car_manifest_and_target%%	*}"
+	car_target_dir="${car_manifest_and_target#*	}"
 
 	# Get the correct repo dir for this mode (cache isolation)
 	car_repo_dir=$(get_repo_dir_for_mode "${car_mode}")
@@ -4242,7 +4630,7 @@ cmd_add_ruleset() {
 
 	# Select manifest and target based on mode using helper function
 	cars_manifest_and_target=$(get_manifest_and_target "${cars_mode}")
-	cars_manifest_file=$(echo "${cars_manifest_and_target}" | cut -f1 -d"	") # Using literal tab as delimiter
+	cars_manifest_file="${cars_manifest_and_target%%	*}"
 
 	# Get the correct repo dir for this mode (cache isolation)
 	cars_repo_dir=$(get_repo_dir_for_mode "${cars_mode}")
@@ -4370,37 +4758,37 @@ cmd_remove_rule() {
 				crr_found_md=false
 				
 				# Check all manifests for .mdc
-				if [ "$(is_mode_active local)" = "true" ] && read_manifest_entries "$LOCAL_MANIFEST_FILE" 2>/dev/null | grep -q "^${crr_mdc_path}$"; then
+				if [ "$(is_mode_active local)" = "true" ] && manifest_has_entry "${LOCAL_MANIFEST_FILE}" "${crr_mdc_path}"; then
 					crr_found_mdc=true
 				fi
-				if [ "$(is_mode_active commit)" = "true" ] && read_manifest_entries "$COMMIT_MANIFEST_FILE" 2>/dev/null | grep -q "^${crr_mdc_path}$"; then
+				if [ "$(is_mode_active commit)" = "true" ] && manifest_has_entry "${COMMIT_MANIFEST_FILE}" "${crr_mdc_path}"; then
 					crr_found_mdc=true
 				fi
-				if [ "$(is_mode_active global)" = "true" ] && read_manifest_entries "$GLOBAL_MANIFEST_FILE" 2>/dev/null | grep -q "^${crr_mdc_path}$"; then
+				if [ "$(is_mode_active global)" = "true" ] && manifest_has_entry "${GLOBAL_MANIFEST_FILE}" "${crr_mdc_path}"; then
 					crr_found_mdc=true
 				fi
 				
 				# Check all manifests for .md
-				if [ "$(is_mode_active local)" = "true" ] && read_manifest_entries "$LOCAL_MANIFEST_FILE" 2>/dev/null | grep -q "^${crr_md_path}$"; then
+				if [ "$(is_mode_active local)" = "true" ] && manifest_has_entry "${LOCAL_MANIFEST_FILE}" "${crr_md_path}"; then
 					crr_found_md=true
 				fi
-				if [ "$(is_mode_active commit)" = "true" ] && read_manifest_entries "$COMMIT_MANIFEST_FILE" 2>/dev/null | grep -q "^${crr_md_path}$"; then
+				if [ "$(is_mode_active commit)" = "true" ] && manifest_has_entry "${COMMIT_MANIFEST_FILE}" "${crr_md_path}"; then
 					crr_found_md=true
 				fi
-				if [ "$(is_mode_active global)" = "true" ] && read_manifest_entries "$GLOBAL_MANIFEST_FILE" 2>/dev/null | grep -q "^${crr_md_path}$"; then
+				if [ "$(is_mode_active global)" = "true" ] && manifest_has_entry "${GLOBAL_MANIFEST_FILE}" "${crr_md_path}"; then
 					crr_found_md=true
 				fi
 				
 				# Check all manifests for extensionless entry (skills stored as rules/<name>)
 				crr_path_noext="${RULES_PATH}/${rule}"
 				crr_found_noext=false
-				if [ "$(is_mode_active local)" = "true" ] && read_manifest_entries "$LOCAL_MANIFEST_FILE" 2>/dev/null | grep -q "^${crr_path_noext}$"; then
+				if [ "$(is_mode_active local)" = "true" ] && manifest_has_entry "${LOCAL_MANIFEST_FILE}" "${crr_path_noext}"; then
 					crr_found_noext=true
 				fi
-				if [ "$(is_mode_active commit)" = "true" ] && read_manifest_entries "$COMMIT_MANIFEST_FILE" 2>/dev/null | grep -q "^${crr_path_noext}$"; then
+				if [ "$(is_mode_active commit)" = "true" ] && manifest_has_entry "${COMMIT_MANIFEST_FILE}" "${crr_path_noext}"; then
 					crr_found_noext=true
 				fi
-				if [ "$(is_mode_active global)" = "true" ] && read_manifest_entries "$GLOBAL_MANIFEST_FILE" 2>/dev/null | grep -q "^${crr_path_noext}$"; then
+				if [ "$(is_mode_active global)" = "true" ] && manifest_has_entry "${GLOBAL_MANIFEST_FILE}" "${crr_path_noext}"; then
 					crr_found_noext=true
 				fi
 
@@ -4441,9 +4829,9 @@ cmd_remove_rule() {
 			case "${crr_mode}" in
 				local)
 					if [ "$(is_mode_active local)" = "true" ]; then
-						if read_manifest_entries "$LOCAL_MANIFEST_FILE" | grep -q "^$rule_path$"; then
-							remove_manifest_entry_from_file "$LOCAL_MANIFEST_FILE" "$rule_path"
-							echo "Removed ${crr_entity_noun}: $rule_path"
+						if manifest_has_entry "${LOCAL_MANIFEST_FILE}" "${rule_path}"; then
+							remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${rule_path}"
+							echo "Removed ${crr_entity_noun}: ${rule_path}"
 							removed=true
 						else
 							warn "${crr_entity_noun_cap} not found in local mode: ${crr_item}"
@@ -4452,9 +4840,9 @@ cmd_remove_rule() {
 					;;
 				commit)
 					if [ "$(is_mode_active commit)" = "true" ]; then
-						if read_manifest_entries "$COMMIT_MANIFEST_FILE" | grep -q "^$rule_path$"; then
-							remove_manifest_entry_from_file "$COMMIT_MANIFEST_FILE" "$rule_path"
-							echo "Removed ${crr_entity_noun}: $rule_path"
+						if manifest_has_entry "${COMMIT_MANIFEST_FILE}" "${rule_path}"; then
+							remove_manifest_entry_from_file "${COMMIT_MANIFEST_FILE}" "${rule_path}"
+							echo "Removed ${crr_entity_noun}: ${rule_path}"
 							removed=true
 						else
 							warn "${crr_entity_noun_cap} not found in commit mode: ${crr_item}"
@@ -4463,9 +4851,9 @@ cmd_remove_rule() {
 					;;
 				global)
 					if [ "$(is_mode_active global)" = "true" ]; then
-						if read_manifest_entries "$GLOBAL_MANIFEST_FILE" | grep -q "^$rule_path$"; then
-							remove_manifest_entry_from_file "$GLOBAL_MANIFEST_FILE" "$rule_path"
-							echo "Removed ${crr_entity_noun}: $rule_path"
+						if manifest_has_entry "${GLOBAL_MANIFEST_FILE}" "${rule_path}"; then
+							remove_manifest_entry_from_file "${GLOBAL_MANIFEST_FILE}" "${rule_path}"
+							echo "Removed ${crr_entity_noun}: ${rule_path}"
 							removed=true
 						else
 							warn "${crr_entity_noun_cap} not found in global mode: ${crr_item}"
@@ -4476,30 +4864,30 @@ cmd_remove_rule() {
 		else
 			# No specific mode - remove from whichever mode contains it
 			if [ "$(is_mode_active local)" = "true" ]; then
-				if read_manifest_entries "$LOCAL_MANIFEST_FILE" | grep -q "^$rule_path$"; then
-					remove_manifest_entry_from_file "$LOCAL_MANIFEST_FILE" "$rule_path"
-					echo "Removed ${crr_entity_noun}: $rule_path"
+				if manifest_has_entry "${LOCAL_MANIFEST_FILE}" "${rule_path}"; then
+					remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${rule_path}"
+					echo "Removed ${crr_entity_noun}: ${rule_path}"
 					removed=true
 				fi
 			fi
 
-			if [ "$(is_mode_active commit)" = "true" ] && [ "$removed" = "false" ]; then
-				if read_manifest_entries "$COMMIT_MANIFEST_FILE" | grep -q "^$rule_path$"; then
-					remove_manifest_entry_from_file "$COMMIT_MANIFEST_FILE" "$rule_path"
-					echo "Removed ${crr_entity_noun}: $rule_path"
+			if [ "$(is_mode_active commit)" = "true" ] && [ "${removed}" = "false" ]; then
+				if manifest_has_entry "${COMMIT_MANIFEST_FILE}" "${rule_path}"; then
+					remove_manifest_entry_from_file "${COMMIT_MANIFEST_FILE}" "${rule_path}"
+					echo "Removed ${crr_entity_noun}: ${rule_path}"
 					removed=true
 				fi
 			fi
 
-			if [ "$(is_mode_active global)" = "true" ] && [ "$removed" = "false" ]; then
-				if read_manifest_entries "$GLOBAL_MANIFEST_FILE" | grep -q "^$rule_path$"; then
-					remove_manifest_entry_from_file "$GLOBAL_MANIFEST_FILE" "$rule_path"
-					echo "Removed ${crr_entity_noun}: $rule_path"
+			if [ "$(is_mode_active global)" = "true" ] && [ "${removed}" = "false" ]; then
+				if manifest_has_entry "${GLOBAL_MANIFEST_FILE}" "${rule_path}"; then
+					remove_manifest_entry_from_file "${GLOBAL_MANIFEST_FILE}" "${rule_path}"
+					echo "Removed ${crr_entity_noun}: ${rule_path}"
 					removed=true
 				fi
 			fi
 
-			if [ "$removed" = "false" ]; then
+			if [ "${removed}" = "false" ]; then
 				warn "${crr_entity_noun_cap} not found in any mode: ${crr_item}"
 			fi
 		fi
@@ -4588,34 +4976,34 @@ cmd_remove_ruleset() {
 			case "${crrs_mode}" in
 				local)
 					if [ "$(is_mode_active local)" = "true" ]; then
-						if read_manifest_entries "$LOCAL_MANIFEST_FILE" | grep -q "^$ruleset_path$"; then
-							remove_manifest_entry_from_file "$LOCAL_MANIFEST_FILE" "$ruleset_path"
-							echo "Removed ruleset: $ruleset_path"
+						if manifest_has_entry "${LOCAL_MANIFEST_FILE}" "${ruleset_path}"; then
+							remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${ruleset_path}"
+							echo "Removed ruleset: ${ruleset_path}"
 							removed=true
 						else
-							warn "Ruleset not found in local mode: $ruleset"
+							warn "Ruleset not found in local mode: ${ruleset}"
 						fi
 					fi
 					;;
 				commit)
 					if [ "$(is_mode_active commit)" = "true" ]; then
-						if read_manifest_entries "$COMMIT_MANIFEST_FILE" | grep -q "^$ruleset_path$"; then
-							remove_manifest_entry_from_file "$COMMIT_MANIFEST_FILE" "$ruleset_path"
-							echo "Removed ruleset: $ruleset_path"
+						if manifest_has_entry "${COMMIT_MANIFEST_FILE}" "${ruleset_path}"; then
+							remove_manifest_entry_from_file "${COMMIT_MANIFEST_FILE}" "${ruleset_path}"
+							echo "Removed ruleset: ${ruleset_path}"
 							removed=true
 						else
-							warn "Ruleset not found in commit mode: $ruleset"
+							warn "Ruleset not found in commit mode: ${ruleset}"
 						fi
 					fi
 					;;
 				global)
 					if [ "$(is_mode_active global)" = "true" ]; then
-						if read_manifest_entries "$GLOBAL_MANIFEST_FILE" | grep -q "^$ruleset_path$"; then
-							remove_manifest_entry_from_file "$GLOBAL_MANIFEST_FILE" "$ruleset_path"
-							echo "Removed ruleset: $ruleset_path"
+						if manifest_has_entry "${GLOBAL_MANIFEST_FILE}" "${ruleset_path}"; then
+							remove_manifest_entry_from_file "${GLOBAL_MANIFEST_FILE}" "${ruleset_path}"
+							echo "Removed ruleset: ${ruleset_path}"
 							removed=true
 						else
-							warn "Ruleset not found in global mode: $ruleset"
+							warn "Ruleset not found in global mode: ${ruleset}"
 						fi
 					fi
 					;;
@@ -4623,31 +5011,31 @@ cmd_remove_ruleset() {
 		else
 			# No specific mode - remove from whichever mode contains it
 			if [ "$(is_mode_active local)" = "true" ]; then
-				if read_manifest_entries "$LOCAL_MANIFEST_FILE" | grep -q "^$ruleset_path$"; then
-					remove_manifest_entry_from_file "$LOCAL_MANIFEST_FILE" "$ruleset_path"
-					echo "Removed ruleset: $ruleset_path"
+				if manifest_has_entry "${LOCAL_MANIFEST_FILE}" "${ruleset_path}"; then
+					remove_manifest_entry_from_file "${LOCAL_MANIFEST_FILE}" "${ruleset_path}"
+					echo "Removed ruleset: ${ruleset_path}"
 					removed=true
 				fi
 			fi
 			
 			if [ "$(is_mode_active commit)" = "true" ]; then
-				if read_manifest_entries "$COMMIT_MANIFEST_FILE" | grep -q "^$ruleset_path$"; then
-					remove_manifest_entry_from_file "$COMMIT_MANIFEST_FILE" "$ruleset_path"
-					echo "Removed ruleset: $ruleset_path"
+				if manifest_has_entry "${COMMIT_MANIFEST_FILE}" "${ruleset_path}"; then
+					remove_manifest_entry_from_file "${COMMIT_MANIFEST_FILE}" "${ruleset_path}"
+					echo "Removed ruleset: ${ruleset_path}"
 					removed=true
 				fi
 			fi
 			
 			if [ "$(is_mode_active global)" = "true" ]; then
-				if read_manifest_entries "$GLOBAL_MANIFEST_FILE" | grep -q "^$ruleset_path$"; then
-					remove_manifest_entry_from_file "$GLOBAL_MANIFEST_FILE" "$ruleset_path"
-					echo "Removed ruleset: $ruleset_path"
+				if manifest_has_entry "${GLOBAL_MANIFEST_FILE}" "${ruleset_path}"; then
+					remove_manifest_entry_from_file "${GLOBAL_MANIFEST_FILE}" "${ruleset_path}"
+					echo "Removed ruleset: ${ruleset_path}"
 					removed=true
 				fi
 			fi
 			
-			if [ "$removed" = "false" ]; then
-				warn "Ruleset not found in any mode: $ruleset"
+			if [ "${removed}" = "false" ]; then
+				warn "Ruleset not found in any mode: ${ruleset}"
 			fi
 		fi
 	done
@@ -4686,8 +5074,8 @@ sync_global_mode() {
 	fi
 
 	sgm_manifest_and_target=$(get_manifest_and_target "global")
-	sgm_manifest_file=$(echo "${sgm_manifest_and_target}" | cut -f1 -d"	")
-	sgm_target_dir=$(echo "${sgm_manifest_and_target}" | cut -f2 -d"	")
+	sgm_manifest_file="${sgm_manifest_and_target%%	*}"
+	sgm_target_dir="${sgm_manifest_and_target#*	}"
 
 	sync_manifest_to_directory "${sgm_manifest_file}" "${sgm_target_dir}" "global" || return 1
 	return 0
@@ -4717,6 +5105,8 @@ sync_global_mode() {
 #
 sync_all_modes() {
 	sync_success=true
+	_SAM_COMMIT_FILES=""
+	_SAM_COMMIT_FILES_READY="false"
 	
 	# Resolve conflicts first (commit mode wins)
 	resolve_conflicts
@@ -4725,34 +5115,45 @@ sync_all_modes() {
 	if [ "$(is_mode_active commit)" = "true" ]; then
 		# Get manifest file and target directory using helper
 		commit_manifest_and_target=$(get_manifest_and_target "commit")
-		commit_manifest_file=$(echo "${commit_manifest_and_target}" | cut -f1 -d"	")
-		commit_target_dir=$(echo "${commit_manifest_and_target}" | cut -f2 -d"	")
+		commit_manifest_file="${commit_manifest_and_target%%	*}"
+		commit_target_dir="${commit_manifest_and_target#*	}"
 		
 		sync_manifest_to_directory "${commit_manifest_file}" "${commit_target_dir}" "commit" || sync_success=false
 	fi
 	
 	# Sync local mode if initialized  
 	if [ "$(is_mode_active local)" = "true" ]; then
+		# Precompute commit deploy filenames once for local-mode conflict checks
+		# (built after commit sync so any standalone relocate in commit mode is reflected)
+		if [ "$(is_mode_active commit)" = "true" ] && [ -f "${COMMIT_MANIFEST_FILE}" ]; then
+			build_commit_deploy_filename_index "${COMMIT_MANIFEST_FILE}" 2>/dev/null || true
+			_SAM_COMMIT_FILES="${BCDFI_FILES}"
+			_SAM_COMMIT_FILES_READY="true"
+		fi
+
 		# Get manifest file and target directory using helper
 		local_manifest_and_target=$(get_manifest_and_target "local")
-		local_manifest_file=$(echo "${local_manifest_and_target}" | cut -f1 -d"	")
-		local_target_dir=$(echo "${local_manifest_and_target}" | cut -f2 -d"	")
+		local_manifest_file="${local_manifest_and_target%%	*}"
+		local_target_dir="${local_manifest_and_target#*	}"
 		
 		sync_manifest_to_directory "${local_manifest_file}" "${local_target_dir}" "local" || sync_success=false
+
+		_SAM_COMMIT_FILES=""
+		_SAM_COMMIT_FILES_READY="false"
 	fi
 	
 	# Sync global mode if initialized
 	if [ "$(is_mode_active global)" = "true" ]; then
 		# Get manifest file and target directory using helper
 		global_manifest_and_target=$(get_manifest_and_target "global")
-		global_manifest_file=$(echo "${global_manifest_and_target}" | cut -f1 -d"	")
-		global_target_dir=$(echo "${global_manifest_and_target}" | cut -f2 -d"	")
+		global_manifest_file="${global_manifest_and_target%%	*}"
+		global_target_dir="${global_manifest_and_target#*	}"
 		
 		sync_manifest_to_directory "${global_manifest_file}" "${global_target_dir}" "global" || sync_success=false
 	fi
 	
 	# Handle any cleanup needed
-	if [ "$sync_success" = "false" ]; then
+	if [ "${sync_success}" = "false" ]; then
 		handle_sync_cleanup
 	fi
 }
@@ -4970,17 +5371,27 @@ sync_manifest_to_directory() {
 #   1 otherwise
 #
 file_exists_in_commit_mode() {
-	fecm_filename="${1}"
+	fecm_filename="$1"
 	
 	if [ "$(is_mode_active commit)" = "false" ] || [ ! -f "${COMMIT_MANIFEST_FILE}" ]; then
 		return 1  # No commit mode, so no conflict
 	fi
 	
-	# Check if commit mode would deploy this filename
-	fecm_commit_files=$(get_files_from_manifest "${COMMIT_MANIFEST_FILE}" 2>/dev/null || true)
+	if [ "${_SAM_COMMIT_FILES_READY}" = "true" ]; then
+		fecm_commit_files="${_SAM_COMMIT_FILES}"
+	else
+		build_commit_deploy_filename_index "${COMMIT_MANIFEST_FILE}" 2>/dev/null || true
+		fecm_commit_files="${BCDFI_FILES}"
+	fi
+
 	if [ -n "${fecm_commit_files}" ]; then
-		echo "${fecm_commit_files}" | grep -q "^${fecm_filename}$"
-		return $?
+		fecm_nl="
+"
+		case "${fecm_nl}${fecm_commit_files}${fecm_nl}" in
+			*"${fecm_nl}${fecm_filename}${fecm_nl}"*)
+				return 0
+				;;
+		esac
 	fi
 	
 	return 1  # Not found in commit mode
@@ -5257,13 +5668,11 @@ copy_entry_to_target() {
 			
 			while IFS= read -r cett_cmd_file; do
 				if [ -n "${cett_cmd_file}" ] && ([ -f "${cett_cmd_file}" ] || [ -L "${cett_cmd_file}" ]); then
-					cett_cmd_filename=$(basename "${cett_cmd_file}")
+					cett_cmd_filename="${cett_cmd_file##*/}"
 					
 					# Skip uppercase .md files (README.md, CHANGELOG.md, etc.) - these are documentation
-					# Check if first character is uppercase
-					cett_first_char=$(echo "${cett_cmd_filename}" | cut -c1)
-					case "${cett_first_char}" in
-						[A-Z])
+					case "${cett_cmd_filename}" in
+						[A-Z]*)
 							# Uppercase filename - skip (documentation)
 							continue
 							;;
@@ -5643,8 +6052,8 @@ if [ "${0##*/}" = "ai-rizz" ]; then
 	# Check for environment variable fallback for manifest
 	if [ -n "${AI_RIZZ_MANIFEST}" ]; then
 		manifest_names=$(parse_manifest_filename_argument "${AI_RIZZ_MANIFEST}")
-		COMMIT_MANIFEST_FILE=$(echo "$manifest_names" | cut -f1 -d"	")
-		LOCAL_MANIFEST_FILE=$(echo "$manifest_names" | cut -f2 -d"	")
+		COMMIT_MANIFEST_FILE="${manifest_names%%	*}"
+		LOCAL_MANIFEST_FILE="${manifest_names#*	}"
 	fi
 	
 	while [ $# -gt 0 ]; do
@@ -5656,8 +6065,8 @@ if [ "${0##*/}" = "ai-rizz" ]; then
 				# Parse the provided filename to determine root and local names
 				manifest_names=$(parse_manifest_filename_argument "$2")
 				
-				COMMIT_MANIFEST_FILE=$(echo "$manifest_names" | cut -f1 -d"	")
-				LOCAL_MANIFEST_FILE=$(echo "$manifest_names" | cut -f2 -d"	")
+				COMMIT_MANIFEST_FILE="${manifest_names%%	*}"
+				LOCAL_MANIFEST_FILE="${manifest_names#*	}"
 				shift 2
 				;;
 			*)

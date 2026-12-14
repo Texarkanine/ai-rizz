@@ -52,4 +52,15 @@ Speed up `ai-rizz` CLI actions (`list`, dual-mode `sync`/`resolve_conflicts`, gi
 * Insights
     - Documenting the two natural bug-fix improvements (literal manifest line matching vs unescaped regex `.`, and space-safe `cmd_list` iteration) upfront keeps semantic QA and differential testing aligned
 
+## 2026-12-13 - PREFLIGHT - COMPLETE
+
+* Work completed
+    - Re-validated the revised Level 2 plan against `ai-rizz` source; both prior fixable findings resolved; TDD ordering passes for all 4 units with no strikes or swaps
+    - `.preflight-status` first line: `PASS WITH ADVISORY`
+* Decisions made
+    - Advisories B1–B9 recorded for Build: guard zero-path `find "$@"` (GNU searches `.`), glob-concat vs `sort` ordering, per-site `-type l` arms in tree rendering, `_readlink_f` hop budget 39→41 under `$((...))`, `IFS= read -r` for raw `head -n1` validators, subshell error containment of `read_manifest_metadata`, hook heredoc out of scope, any-extension local-ruleset predicate, `${PWD##*/}` at `/`
+    - Radical advisory: unify deploy-membership logic into one invalidated per-invocation deploy-plan table
+* Insights
+    - `expr` exits 1 on a zero result, so `while ... && n=$(expr n - 1)` loops terminate one step earlier than the `$((...))` equivalent
+
 

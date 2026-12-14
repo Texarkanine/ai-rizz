@@ -1,0 +1,1 @@
+list/add auto-pulling upstream and add/remove calling sync_all_modes across all active modes are deliberate freshness invariants so users are never silently stale; manifest headers also parse on every invocation.
